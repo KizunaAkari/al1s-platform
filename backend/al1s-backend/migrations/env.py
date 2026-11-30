@@ -9,6 +9,7 @@ from al1s.adapters.postgres import trading_admin_models as trading_admin_models
 from al1s.adapters.postgres import bot_models as bot_models
 from al1s.adapters.postgres import bot_ai_models as bot_ai_models
 from al1s.adapters.postgres import bot_drawing_models as bot_drawing_models
+from al1s.adapters.postgres import bot_image_search_models as bot_image_search_models
 from al1s.adapters.postgres import bot_ai_history_models as bot_ai_history_models
 from al1s.adapters.postgres import component_models as component_models
 from al1s.adapters.postgres import delivery_models as delivery_models

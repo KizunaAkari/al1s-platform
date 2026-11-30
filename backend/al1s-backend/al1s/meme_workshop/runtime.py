@@ -17,6 +17,7 @@ from al1s.api.freqtrade import router as freqtrade_router
 from al1s.api.trading_admin import router as trading_admin_router
 from al1s.api.bot_ai import router as ai_router
 from al1s.api.bot_drawing import router as drawing_router
+from al1s.api.bot_image_search import router as image_search_router
 from al1s.bots.errors import BotDomainError
 from al1s.bots.qq_identity.contracts import QqIdentityError
 from al1s.bots.qq_identity.repository import QqIdentityRepository
@@ -55,6 +56,7 @@ def create_runtime_app(
     drawing_media=None,
     drawing_service=None,
     drawing_runner=None,
+    image_search_repository=None,
 ) -> FastAPI:
     if len(control_token.encode()) < 32:
         raise ValueError("meme_control_token_too_short")
@@ -111,6 +113,10 @@ def create_runtime_app(
             app.state.drawing_service = drawing_service
             app.state.drawing_runner = drawing_runner
             app.include_router(drawing_router, prefix="/api/v1")
+        if image_search_repository is not None:
+            app.state.image_search_repository = image_search_repository
+            app.state.image_search_worker = qq_worker
+            app.include_router(image_search_router, prefix="/api/v1")
         if quant_settings is not None and quant_gateway is not None:
             app.state.quant_settings = quant_settings
             app.state.trading_replies = TradingReplyRepository(quant_settings.sessions)

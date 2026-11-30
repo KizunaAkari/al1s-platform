@@ -86,14 +86,10 @@ def run_loop(
         stop.wait(interval)
 
 
-def main() -> None:
-    configure_logging()
+def run(stop: Event) -> None:
     settings = get_settings().model_copy(
         update={"database_pool_size": 2, "database_max_overflow": 0}
     )
-    stop = Event()
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, lambda _signum, _frame: stop.set())
     engine = create_database_engine(settings)
     sessions = create_session_factory(engine)
     cipher = FernetSecretCipher(settings.notification_master_key.get_secret_value())
@@ -133,6 +129,14 @@ def main() -> None:
     finally:
         evidence_store.close()
         engine.dispose()
+
+
+def main() -> None:
+    configure_logging()
+    stop = Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda _signum, _frame: stop.set())
+    run(stop)
 
 
 if __name__ == "__main__":

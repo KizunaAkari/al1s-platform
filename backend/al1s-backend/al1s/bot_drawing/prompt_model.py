@@ -52,7 +52,9 @@ class DrawingPromptModel:
             [{"role": "user", "content": json.dumps(request, ensure_ascii=False)}], json_output=True)
         if not isinstance(response, dict) or response.get("tool_calls"):
             raise ValueError("drawing_wish_invalid")
-        return decode_wish(response.get("text"), intent.negative)
+        raw_positive, raw_negative = decode_wish(response.get("text"))
+        positive, negative = decode_wish(response.get("text"), intent.negative)
+        return positive, negative, {"positive": raw_positive, "negative": raw_negative}
 
     async def test_model(self, service_id, profile_id):
         catalog = await asyncio.to_thread(self.repository.list_prompt_models, service_id)

@@ -8,14 +8,26 @@ AI执行部署前遵守[容器复用与宿主进程确认规则](../AGENTS.md#re
 
 ## 新环境配置与构建
 
-先按照[平台 README](../README.md#克隆完整源码)递归克隆三个源码仓库。下面的镜像构建命令从工作区根目录执行，不要求已经存在本机发布包：
+首次获取源码时递归克隆平台、前端和终端仓库。镜像构建需要 Git、Docker Engine 或使用 Linux 容器的 Docker Desktop，以及 Docker Compose v2。
 
 ```sh
-docker build -f al1s-deployment/platform/Dockerfile -t al1s-platform:local .
+git clone --recurse-submodules https://github.com/KizunaAkari/al1s-platform.git AL1S
+cd AL1S
+```
+
+在干净的既有克隆中，可用 `git submodule update --init --recursive` 补齐缺少的子模块。已有本地改动时，先分别核对根目录、`al1s-frontend/` 和 `terminals/` 的分支、提交与工作区。平台仓库记录两个子模块的确切提交。
+
+在工作区根目录分别构建 Rust 应用与 Alembic 工具镜像。应用镜像内含 Vue 静态产物，Discord Worker 仍由 Bot 项目发布。
+
+```sh
+docker build -f al1s-deployment/platform/Dockerfile --target rust-runtime -t al1s-platform-app:local .
+docker build -f al1s-deployment/platform/Dockerfile --target migration -t al1s-platform-migrate:local .
 docker build -f backend/al1s-bot/Dockerfile -t al1s-plachta:local backend
 ```
 
-新环境复制 `.env.example`、`.env.tls.example` 到本机环境文件，替换全部秘密占位值并设置管理员密码。TLS 的公开平台/S3/MQTT 地址与证书 SAN 要一致；默认配置以 `al1s.local` 为例。仅在新环境生成 CA，现有平台不得覆盖当前 CA：
+Rust 平台的本地检查与构建说明见[后端构建入口](../backend/al1s-backend/README.md#container-build)。基础镜像版本和摘要见相应 Dockerfile，更换镜像源时使用该文件声明的构建参数。Linux ARM64 终端的离线资源和 Android APK 的构建条件见[终端说明](../terminals/README.md)。
+
+新环境把本目录的 `.env.example`、`.env.tls.example` 分别复制为 `.env`、`.env.tls`。管理员密码至少 12 个字符，数据库、S3、MQTT、通知主密钥及各签名密钥分别设置独立秘密，密钥长度按示例字段要求填写。TLS 的公开平台、S3 和 MQTT 地址与证书 SAN 要一致，默认域名为 `al1s.local`。下面的 CA 初始化命令只用于新环境，已有平台沿用原 CA。
 
 ```powershell
 ./al1s-deployment/scripts/Initialize-Tls.ps1 -DnsName al1s.local -IpAddress 127.0.0.1
@@ -29,25 +41,11 @@ sh al1s-deployment/scripts/initialize-tls.sh al1s.local --ip 127.0.0.1
 
 浏览器/终端需要信任公开 `ca.crt`。TLS 初始化生成的私钥留在本机，不进入 Git 或终端。
 
-基础 TLS Compose 不会自动把 `.env` 中的浏览器 Origin 传给后端。新环境要启动浏览器管理界面时，另建本机文件 `al1s-deployment/compose/compose.browser-origins.yaml`，为后端显式配置允许的来源；按实际域名和端口修改，不使用通配来源：
-
-```yaml
-services:
-  backend:
-    environment:
-      AL1S_CORS_ORIGINS: "https://al1s.local:8443,https://localhost:8443,https://127.0.0.1:8443"
-```
-
-这沿用既有管理员 Origin/CSRF 校验，不信任任意转发来源；已有平台的 `compose.platform.yaml` 已负责同一项配置，不用此示例覆盖现有部署。独立新环境可以用这组配置先检查，再构建所需镜像：
-
-```sh
-docker compose -p al1s-platform --env-file al1s-deployment/.env --env-file al1s-deployment/.env.tls -f al1s-deployment/compose/compose.unified.yaml -f al1s-deployment/compose/compose.tls.yaml -f al1s-deployment/compose/compose.browser-origins.yaml config --quiet
-docker compose -p al1s-platform --env-file al1s-deployment/.env --env-file al1s-deployment/.env.tls -f al1s-deployment/compose/compose.unified.yaml -f al1s-deployment/compose/compose.tls.yaml -f al1s-deployment/compose/compose.browser-origins.yaml build backend migrate s3-init
-```
-
-准备确认后，在全新环境中用同一组参数执行 `up -d --wait` 启动；数据库迁移和 S3 初始化是一次性服务。该基础组合为独立新环境使用，不包含现有验收平台的 external 数据卷、宿主管理、日志与 Bot 控制覆盖层；已有环境继续使用下方管理入口，不以这组参数改建现有平台。Bot 和 Linux 的 Compose 需要另行配置外部控制网络、日志收集器、身份和设备挂载。
+P0 使用 [compose.runtime.yaml](compose/compose.runtime.yaml)。在已登记的环境文件中配置 `AL1S_BROWSER_ORIGINS`、各容器的镜像和现有数据路径。应用镜像登记到 `AL1S_COMPONENT_PLATFORM_IMAGE`，Alembic 镜像单独登记到 `AL1S_PLATFORM_MIGRATE_IMAGE`。当前平台切换前先保存完整的旧 Compose、镜像、Schema revision、UDP 端口和日志卷身份。 [首切和回滚门禁](../docs/rust-migration.md#cutover-and-later-scope)
 
 ## 已初始化平台的日常操作
+
+发布前可以从完整平台工作区运行 `ctest --test-dir automation-tests -N -L deployment`，再按候选制品选择对应门禁。
 
 在工作区根目录执行：
 
@@ -56,25 +54,25 @@ docker compose -p al1s-platform --env-file al1s-deployment/.env --env-file al1s-
 ./al1s-deployment/scripts/Manage-Platform.ps1 -Action Validate
 ```
 
-需要停启时使用同一脚本的 Start / Stop。Start 使用既定配置且不构建、不迁移，但可能重建配置发生变化的服务；操作前按台账核对镜像、活动任务与挂载。
+已完成首切的环境使用同一脚本的 `Start` 和 `Stop`。启动器使用已登记的本机镜像，并在发现旧日志收集器、旧应用或未结算维护操作时拒绝停启。迁移用 `Migrate` 显式运行，要求应用已停止和数据库可用。
 
-脚本完整加载环境文件与 Compose 覆盖层，包括 compose.logging.yaml。先启动独立日志收集器，再切换业务容器的 syslog 驱动；收集器用独立持久卷按 Docker 事件时间保留最多 7 天并物理清理。现有 external 卷/网络的历史 smoke 名称是有效数据身份，不能省略 compose.platform.yaml，也不能作为临时测试残留删除。不要用旧 smoke 启动示例重建该实例。
+Rust 应用承接回环 UDP 15144 和现有日志卷，负责接收、读取和七天清理。带历史 smoke 名称的 external 卷和网络仍承载现有平台数据。隔离门禁使用独立卷、端口和证书。
 
 平台所在电脑的访问地址、远端地址及 TLS 配置只在部署台账维护；不要把本机回环地址配置给远端终端。
 
-## 当前单机合并布局
+## P0 单机合并布局
 
-平台常驻7个服务：backend、tls-gateway、postgres、storage、mosquitto、ops、log-collector；Bot保留llbot和discord-worker两个服务键，显示容器名为al1s-bot-qq/al1s-bot-discord。旧内部DNS别名仍兼容，不重写现有连接、对象键、队列或账号身份。
+平台常驻 `backend`、`tls-gateway`、`postgres`、`storage`、`mosquitto` 和 `ops`。Alembic 作业在 `tools` profile，S3 初始化由应用启动流程执行。Bot 继续由独立项目运行，服务键为 `llbot` 和 `discord-worker`，容器名称为 `al1s-bot-qq` 和 `al1s-bot-discord`。
 
-私有`.env.consolidation`登记组合镜像和布局，Manage-Platform自动加载compose.ops.yaml与compose.storage.yaml；常规Start不启动legacy profile或初始化服务。首次迁移/初始化使用完整配置的显式工具入口`run --rm --no-deps migrate` / `s3-init`，不要以整体up制造退出对象。旧profile只用于明确恢复，不与新存储同时运行。
+启动器和 ops 登记使用同一份主 Compose。私有 `.env.consolidation` 仍提供已登记的组合镜像和卷。旧拆分清单和退出配置属于首切回滚材料。
 
 存储镜像用storage/Dockerfile和明确的PLATFORM_IMAGE、SEAWEED_IMAGE构建；原四份卷分别挂至master/volume/filer/s3目录，镜像带布局标记并逐角色健康检查。ops/Dockerfile以已核对维护镜像构建，两个控制进程保留独立端口/Token；它保持平台停服执行和状态查询，日志独立。布局、备份和固定写入者停写/恢复一起校验；原始weed镜像不能直接替换组合存储。
 
 ## 组件版本与升级
 
-管理员 → 组件管理统一展示运行版本、版本库及升级记录。MaaFramework随Linux终端镜像升级；PostgreSQL、SeaweedFS四服务和MQTT由独立维护执行器管理。上传/校验不安装，必须选择已发布包、通过预检并确认升级。普通升级只接受已验证的兼容数据格式；未经验证的跨主版本迁移拒绝执行。
+管理员 → 组件管理统一展示运行版本、版本库和升级记录。MaaFramework 随 Linux 终端镜像升级，PostgreSQL、合并 SeaweedFS 和 MQTT 由独立维护执行器管理。安装需要选择已发布包、通过预检并确认升级。跨主版本升级需要已验证的数据迁移。
 
-初始化后，`Manage-Platform.ps1`自动加载已登记的`component-images.env`、私有`.env.component-host`及`compose.components.yaml`，日常Start不会覆盖所选版本。维护模块属于后端工程，以`ops`服务和`al1s-platform-ops`容器纳入同一平台Compose，统一启停、健康和日志，不发布宿主端口，不注册Windows登录任务。仅维护容器承载维护Docker权限，API和Bot控制代理权限不扩大。私有配置、证书、操作日志和恢复点保留在登记部署目录，不得作为临时制品清理或进入Git。
+`Manage-Platform.ps1` 加载已登记的 `component-images.env` 和私有 `.env.component-host`。维护容器与平台共享 Compose 启停、健康和日志配置。只有 ops 挂载 Docker Socket，维护和 Bot 控制仍使用内部网络。私有配置、证书、操作日志和恢复点保留在登记部署目录。
 
 维护镜像用工作区根目录作为构建上下文：`docker build -f al1s-deployment/component-maintenance/Dockerfile --build-arg PLATFORM_IMAGE=<已核对的兼容平台镜像> -t al1s-component-maintenance:local .`。Docker CLI来源固定摘要；离线构建可用`DOCKER_CLI_IMAGE`指定已核对的本机CLI镜像。登记入口`component-maintenance/register.py`接受现有私有`host.json`、明确的`--engine-root`、`--platform-url`及`--image`，沿用原凭据/目录和现有CA生成内部服务证书。平台URL须是该网关证书覆盖的DNS地址；网关内部别名使用同一主机名。`--engine-root`必须是在Docker引擎和维护容器内指向同一物理目录的Linux绝对路径，Windows/Docker Desktop先以无网络子容器验证绑定源，不能把Windows路径直接当Linux挂载源。填写值使用私有`.env.component-host`，公开字段示例见`.env.component-host.example`。
 
@@ -86,30 +84,30 @@ docker compose -p al1s-platform --env-file al1s-deployment/.env --env-file al1s-
 |---|---|
 | 完整平台 | [platform/Dockerfile](platform/Dockerfile)，构建上下文为工作区根目录 |
 | 前端专项更新 | [platform/Dockerfile.frontend-update](platform/Dockerfile.frontend-update)；先在 al1s-frontend 构建，以 dist 为上下文，基底必须为明确核对过的兼容镜像 |
-| 平台基础 Compose | [compose/compose.unified.yaml](compose/compose.unified.yaml) |
-| TLS / 宿主管理 / 当前平台覆盖 | compose.tls.yaml、compose.host-management.yaml、compose.platform.yaml |
+| P0 运行 Compose | [compose/compose.runtime.yaml](compose/compose.runtime.yaml) |
+| 验收与回滚参考 | `compose.unified.yaml` 和旧覆盖层 |
 | Linux 终端 | [linux/compose.arm64.yaml](linux/compose.arm64.yaml)；先安装本机回环 syslog 收集器服务，再重建终端容器 |
 | Bot | [bots/compose.yaml](bots/compose.yaml)，配置/账号资料留在 bots，不进入发布包 |
 | 导出产物 | packages/platform、packages/linux、packages/android |
 
 `platform/Dockerfile.*-update` 是历史专项覆盖入口，不带默认基底。使用前须显式传入已核对 image ID 或 digest 的 `BASE_IMAGE`，逐项确认基底的数据库 revision、Python 依赖和被覆盖模块的调用合同与本次源码相容；带 `COPY --from=backend/frontend` 的入口还须分别提供对应命名构建上下文。无法确认兼容集合时使用完整平台 Dockerfile。专项入口不改变 Compose 项目、容器、网络或卷名。
 
-平台应用包含静态前端、API 和六个 worker：events、media、scheduler、notifications、terminal-monitor、release-verifier。Supervisor 七进程与 API 依赖均正常才健康；停止总预算 390 秒，迁移不由常驻 worker 重复运行。
+平台应用由 `al1s serve` 作为 PID 1 提供 Vue、HTTP/WS 和后台任务。应用绑定 UDP 后等待 PostgreSQL、S3 和 MQTT 就绪，收到 SIGTERM 后停止接收新任务并刷新日志。独立 Alembic 作业由运维入口显式执行。
 
 Bot 容器控制代理由同一平台 Compose 项目管理，随 `Manage-Platform.ps1` 的 Status、Start、Stop 一起操作。它是ops内的独立鉴权进程，与维护执行器共同受容器管理；只有ops承载Docker管理权限，平台应用不挂载。代理仅接入内部控制网络，不发布宿主端口，目标固定为部署配置中的 QQ 和 Discord 容器。Socket 本身具有宿主 Docker 的广泛权限，因此变更代理配置和镜像前须单独核对。
 
-新开发环境可以从部署目录使用以下入口，先明确独立项目、端口、网络、卷和环境文件：
+已登记的 P0 环境可以从部署目录使用以下入口。隔离开发环境先设置独立的项目、端口、网络、卷和环境文件。
 
 ```powershell
 ./scripts/platform.ps1 config
 ./scripts/platform.ps1 start
 ```
 
-Linux 对应 `sh ./scripts/platform.sh config` / `start`。这些脚本可能创建 .env、构建镜像、初始化存储和迁移数据库；不用于只恢复现有平台。实际端口以 Compose 解析结果为准，API 与前端由统一应用同源提供。
+Linux 对应 `sh ./scripts/platform.sh config` / `start`。两个入口使用同一份已登记清单，迁移由 `migrate` 单独执行。实际端口以 Compose 解析结果为准，API 和前端由统一应用同源提供。
 
 常用命令有 start、stop、restart、status、logs、config、test、kernel-test；TLS 使用 config-tls、start-tls、stop-tls、restart-tls。PowerShell 另提供 execution-test 与 import-scripts，以脚本参数为准。
 
-kernel-test 会创建并删除专用 al1s_stage2_test 数据库，检查迁移及数据库/S3 契约；执行前核对目标服务器与隔离资源。临时 smoke 覆盖层 `compose.smoke.yaml` 必须设置本次唯一的 `AL1S_SMOKE_ID`，并与基础 `compose.unified.yaml` 合并检查项目、容器、网络、卷名称；不得带现用平台覆盖层或现用数据执行测试。现用 external 卷虽带历史 smoke 字样，仍是有效业务数据。
+`kernel-test` 转交[独立测试框架](../automation-tests/deployment/verify-execution-kernel.sh)，会创建并删除专用数据库 `al1s_execution_test`。执行前核对目标服务器和隔离资源。临时 smoke 覆盖层 `compose.smoke.yaml` 必须设置本次唯一的 `AL1S_SMOKE_ID`，并与基础 `compose.unified.yaml` 合并检查项目、容器、网络、卷名称。现用 external 卷虽带历史 smoke 字样，仍是有效业务数据，测试应使用单独的数据和覆盖层。
 
 ## TLS 与存储
 

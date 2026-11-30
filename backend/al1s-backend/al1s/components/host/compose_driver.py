@@ -25,7 +25,9 @@ class ComposeDeployment:
 
     def config(self) -> JsonObject:
         result = json.loads(
-            self.runner.run([*self.settings.compose_arguments(), "config", "--format", "json"])
+            self.runner.run([
+                *self.settings.compose_arguments(), "--profile", "tools", "config", "--format", "json",
+            ])
         )
         if result.get("name") != self.settings.project:
             raise ValueError("component_project_changed")
@@ -145,8 +147,9 @@ class ComposeDeployment:
             for service in component_services(baseline, component):
                 expected["services"][service]["image"] = image
             if component == "platform":
+                previous = original[SELECTORS["platform"]]
                 for name in ("migrate", "s3-init", "log-collector"):
-                    if name in expected["services"]:
+                    if expected["services"].get(name, {}).get("image") == previous:
                         expected["services"][name]["image"] = image
             if self.config() != expected:
                 raise ValueError("component_unexpected_configuration_change")

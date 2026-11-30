@@ -10,12 +10,7 @@ from al1s.components.host.layout import service_map, storage_layout
 
 VERSION_COMMANDS = {
     "maa": ["python", "-c", "from maa.library import Library;print(Library.version())"],
-    "platform": [
-        "python",
-        "-c",
-        "import os;from al1s.app.config import Settings;"
-        "print(os.environ.get('AL1S_SERVICE_VERSION',Settings.model_fields['service_version'].default))",
-    ],
+    "platform": ["/usr/local/bin/al1s", "version", "platform"],
     "postgresql": ["postgres", "--version"],
     "s3": ["weed", "version"],
     "mqtt": ["/usr/sbin/mosquitto", "-h"],
@@ -28,7 +23,20 @@ VERSION_COMMANDS = {
 
 
 def parsed_version(component: str, output: str) -> str:
-    if component in {"platform", "linux-terminal", "maa"}:
+    if component == "platform":
+        try:
+            response = json.loads(output)
+        except json.JSONDecodeError as exc:
+            raise ValueError("component_native_version_unknown") from exc
+        if (
+            not isinstance(response, dict)
+            or set(response) != {"component", "version"}
+            or response["component"] != component
+            or not isinstance(response["version"], str)
+        ):
+            raise ValueError("component_native_version_unknown")
+        value = response["version"]
+    elif component in {"linux-terminal", "maa"}:
         value = output.strip()
     elif component == "s3":
         matched = re.search(r"version\s+\S+\s+(\d+(?:\.\d+)+)", output)

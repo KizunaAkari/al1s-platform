@@ -17,7 +17,7 @@ from cryptography.x509.oid import NameOID
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "backend" / "al1s-backend")
 )
-from al1s.components.host.container_config import relocate_settings
+from al1s.components.host.container_config import relocate_settings, select_runtime_manifest
 
 
 def issue_certificate(ca_root: Path, runtime: Path) -> tuple[Path, Path]:
@@ -76,7 +76,7 @@ def environment_text(
         "AL1S_COMPONENT_HOST": "'"
         + json.dumps(connection, separators=(",", ":"))
         + "'",
-        "AL1S_COMPONENT_MAINTENANCE_IMAGE": image,
+        "AL1S_OPS_IMAGE": image,
         "AL1S_COMPONENT_ROOT": engine_root,
         "AL1S_COMPONENT_DEPLOYMENT_SOURCE": root.as_posix(),
         "AL1S_COMPONENT_CONFIG": engine_root
@@ -119,7 +119,12 @@ def main():
         shutil.copy2(environment, backup / "component-host.env.before")
     relocate_settings(original, arguments.engine_root, arguments.platform_url)
     ca_root = root / "compose" / "tls" / "generated"
-    cert_path, key_path = issue_certificate(ca_root, runtime)
+    cert_path = runtime / "container-server.crt"
+    key_path = runtime / "container-server.key"
+    if cert_path.exists() != key_path.exists():
+        raise ValueError("Existing ops TLS identity is incomplete")
+    if not cert_path.exists():
+        cert_path, key_path = issue_certificate(ca_root, runtime)
     original["certificate_file"], original["private_key_file"] = (
         str(cert_path),
         str(key_path),
@@ -127,7 +132,12 @@ def main():
     settings = relocate_settings(
         original, arguments.engine_root, arguments.platform_url
     )
+    select_runtime_manifest(settings)
     output = runtime / "container.json"
+    before = backup / "container.json.before"
+    if output.exists() and not before.exists():
+        shutil.copy2(output, before)
+        os.chmod(before, 0o600)
     output.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     os.chmod(output, 0o600)
     text = environment_text(

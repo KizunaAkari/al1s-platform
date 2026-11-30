@@ -23,7 +23,7 @@ _OWNED_FILE = re.compile(r"^(?:input\.(?:png|jpeg|webp)|output\.(?:png|gif)|\.(?
 _MARKER = '.al1s-owner'
 
 
-def validate_image_data(value: str) -> None:
+def validate_image_data(value: str) -> tuple[int, int]:
     if not isinstance(value, str) or len(value) > MAX_IMAGE_DATA:
         raise ValueError("drawing_image_invalid")
     match = _IMAGE_DATA.fullmatch(value)
@@ -39,6 +39,7 @@ def validate_image_data(value: str) -> None:
                     or min(width, height) < 1 or max(width, height) > 4096 or width * height > MAX_PIXELS):
                 raise ValueError("drawing_image_invalid")
             image.load()
+            return width, height
     except (binascii.Error, OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         raise ValueError("drawing_image_invalid") from None
 

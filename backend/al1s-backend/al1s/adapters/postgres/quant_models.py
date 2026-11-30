@@ -121,7 +121,16 @@ class QuantReplyRow(Base):
             "status IN ('queued','sending','sent','unknown')", name="ck_quant_reply_status"
         ),
         CheckConstraint("interval_seconds BETWEEN 1 AND 3600", name="ck_quant_reply_interval"),
+        CheckConstraint(
+            "image IS NULL OR octet_length(image) <= 524288", name="ck_quant_reply_image"
+        ),
         Index("ix_quant_reply_queue", "status", "created_at", "id"),
+        Index(
+            "ix_quant_reply_expiry",
+            "expires_at",
+            "id",
+            postgresql_where=text("expires_at IS NOT NULL AND status = 'queued'"),
+        ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     service_id: Mapped[UUID] = mapped_column(ForeignKey("bot_services.id", ondelete="RESTRICT"))

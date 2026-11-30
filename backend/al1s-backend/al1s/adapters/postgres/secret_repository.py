@@ -5,9 +5,17 @@ from uuid import UUID
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
-from al1s.adapters.postgres.bot_models import BotConfigVersionRow
 from al1s.adapters.postgres.bot_ai_models import BotAiChatProfileRow, BotAiProviderRow
-from al1s.adapters.postgres.bot_drawing_models import BotDrawingPromptRevisionRow, BotDrawingRevisionRow, BotDrawingSettingsRow
+from al1s.adapters.postgres.bot_drawing_models import (
+    BotDrawingPromptRevisionRow,
+    BotDrawingRevisionRow,
+    BotDrawingSettingsRow,
+)
+from al1s.adapters.postgres.bot_image_search_models import (
+    BotImageSearchBrowserCookiesRow,
+    BotImageSearchModelRow,
+)
+from al1s.adapters.postgres.bot_models import BotConfigVersionRow
 from al1s.adapters.postgres.notification_models import EncryptedSecretRow, NotificationChannelRow
 from al1s.secrets.types import SecretRecord
 
@@ -88,12 +96,23 @@ class PostgresSecretRepository:
             .where(BotDrawingRevisionRow.online_secret_id == EncryptedSecretRow.id)
             .exists()
         )
+        search_model_reference = (
+            select(BotImageSearchModelRow.service_id)
+            .where(BotImageSearchModelRow.secret_id == EncryptedSecretRow.id)
+            .exists()
+        )
+        search_cookie_reference = (
+            select(BotImageSearchBrowserCookiesRow.service_id)
+            .where(BotImageSearchBrowserCookiesRow.secret_id == EncryptedSecretRow.id)
+            .exists()
+        )
         deleted_ids = self._session.scalars(
             delete(EncryptedSecretRow)
             .where(
                 EncryptedSecretRow.id.in_(secret_ids),
                 ~or_(notification_reference, bot_reference, ai_reference, chat_profile_reference,
-                     drawing_reference, drawing_prompt_reference, drawing_online_reference),
+                     drawing_reference, drawing_prompt_reference, drawing_online_reference,
+                     search_model_reference, search_cookie_reference),
             )
             .returning(EncryptedSecretRow.id)
         ).all()

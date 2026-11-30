@@ -17,14 +17,10 @@ from al1s.execution.terminal_health import TerminalHealthMonitor
 from al1s.infrastructure.database import create_database_engine, create_session_factory
 
 
-def main() -> None:
-    configure_logging()
+def run(stop: Event) -> None:
     settings = get_settings().model_copy(
         update={"database_pool_size": 2, "database_max_overflow": 0}
     )
-    stop = Event()
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, lambda _signum, _frame: stop.set())
     engine = create_database_engine(settings)
     sessions = create_session_factory(engine)
     health = TerminalHealthMonitor(
@@ -48,6 +44,14 @@ def main() -> None:
             stop.wait(5)
     finally:
         engine.dispose()
+
+
+def main() -> None:
+    configure_logging()
+    stop = Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda _signum, _frame: stop.set())
+    run(stop)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import json
 
 from .safety import read_output, remove_output
 
-ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v8"
+ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v9"
 MAX_REQUEST = 320 * 1024
 
 

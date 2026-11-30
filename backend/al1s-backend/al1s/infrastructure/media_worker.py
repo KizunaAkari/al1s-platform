@@ -23,11 +23,7 @@ from al1s.kernel.ports import UnitOfWork
 from al1s.maa.artifact_staging_cleanup import ArtifactStagingCleanup
 
 
-def main() -> None:
-    configure_logging()
-    stop = Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
+def run(stop: Event) -> None:
     settings = get_settings()
     engine = create_database_engine(settings)
     sessions = create_session_factory(engine)
@@ -82,6 +78,14 @@ def main() -> None:
     finally:
         store.close()
         engine.dispose()
+
+
+def main() -> None:
+    configure_logging()
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    run(stop)
 
 
 if __name__ == "__main__":

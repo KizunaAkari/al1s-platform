@@ -24,10 +24,25 @@ BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
 URL_CREDENTIAL = re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@")
 URL_QUERY = re.compile(r"(?i)(https?://[^\s?#]+)\?[^\s\"']+")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-NETWORK = re.compile(r"(?i)connect|disconnect|reconnect|network|socket|timeout|offline|online|连接|断开|网络|超时|登录|离线|上线")
+NETWORK = re.compile(
+    r"(?i)connect|disconnect|reconnect|network|timeout|offline|online|"
+    r"(?:web)?socket[\s_-]+(?:open|clos|fail|error|broken|reset)|连接|断开|网络|超时|登录|离线|上线"
+)
 ERROR = re.compile(r"(?i)\b(error|exception|fatal|critical|failed|failure)\b|错误|失败|异常")
 WARNING = re.compile(r"(?i)\b(warn|warning)\b|警告")
 HTTP_ERROR = re.compile(r'"\s+([45]\d\d)\s+')
+TEXT_LEVEL = re.compile(
+    r"^(?:\[[0-9:. +\-TZ]+\]\s*)?(?:\[(debug|info|warn|warning|error|fatal|critical|d|i|w|e)\]|"
+    r"(debug|info|warning|error|critical):)(?:\s|$)",
+    re.IGNORECASE,
+)
+PMHQ_STARTUP_INFO = re.compile(
+    r"^\[PMHQ-INIT\] Step (?:0: Checking main process|1: Initializing logger)$"
+)
+NGINX_LEVEL = re.compile(
+    r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} "
+    r"\[(debug|info|notice|warn|error|crit|alert|emerg)\] \d+#\d+:"
+)
 
 
 def clean_text(value: str) -> str:
@@ -56,10 +71,44 @@ def describe(message: str, priority: int) -> tuple[str, str, bool]:
     except (ValueError, RecursionError):
         pass
     level = str(parsed.get("level", "")).lower() if isinstance(parsed, dict) else ""
-    http = HTTP_ERROR.search(message)
-    if priority % 8 <= 3 or level in {"error", "critical", "fatal", "exception"} or ERROR.search(message) or (http and http[1].startswith("5")):
+    if not level:
+        text = ANSI.sub("", message).strip()
+        nginx = NGINX_LEVEL.match(text)
+        prefix = TEXT_LEVEL.match(text)
+        if nginx:
+            level = nginx[1]
+        elif prefix:
+            level = str(prefix.group(1) or prefix.group(2)).lower()
+        elif PMHQ_STARTUP_INFO.fullmatch(message.strip()):
+            level = "info"
+    http = HTTP_ERROR.search(message) if not isinstance(parsed, dict) else None
+    status = parsed.get("status_code", parsed.get("status")) if isinstance(parsed, dict) else None
+    status = status if type(status) is int and 400 <= status <= 599 else None
+    failed = parsed.get("failed") if isinstance(parsed, dict) else None
+    worker_failed = (
+        isinstance(parsed, dict)
+        and parsed.get("event") == "platform_worker_cycle"
+        and type(failed) is int
+        and failed > 0
+    )
+    if (
+        (http and http[1].startswith("5"))
+        or (status is not None and status >= 500)
+        or worker_failed
+        or level in {"error", "critical", "fatal", "exception", "e", "crit", "alert", "emerg"}
+    ):
         category = "error"
-    elif priority % 8 == 4 or level in {"warn", "warning"} or WARNING.search(message) or http:
+    elif http or status is not None or level in {"warn", "warning", "w"}:
+        category = "warning"
+    elif level in {"debug", "info", "notice", "trace", "d", "i"}:
+        category = "info"
+    elif ERROR.search(message):
+        category = "error"
+    elif WARNING.search(message):
+        category = "warning"
+    elif priority % 8 <= 3:
+        category = "error"
+    elif priority % 8 == 4:
         category = "warning"
     else:
         category = "info"

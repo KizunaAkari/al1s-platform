@@ -17,11 +17,7 @@ from al1s.infrastructure.database import create_database_engine, create_session_
 from al1s.releases.service import ReleaseService
 
 
-def main() -> None:
-    configure_logging()
-    stop = Event()
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, lambda _signum, _frame: stop.set())
+def run(stop: Event) -> None:
     settings = get_settings().model_copy(
         update={"database_pool_size": 1, "database_max_overflow": 0}
     )
@@ -48,6 +44,14 @@ def main() -> None:
         monitor.join(timeout=20)
         objects.close()
         engine.dispose()
+
+
+def main() -> None:
+    configure_logging()
+    stop = Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda _signum, _frame: stop.set())
+    run(stop)
 
 
 if __name__ == "__main__":

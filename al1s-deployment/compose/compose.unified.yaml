@@ -214,21 +214,13 @@ services:
     environment:
       <<: *backend-environment
       AL1S_TEST_S3: "1"
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        test_database_url="$${AL1S_DATABASE_URL%/*}/al1s_execution_test"
-        export AL1S_DATABASE_URL="$$test_database_url"
-        export AL1S_TEST_DATABASE_URL="$$test_database_url"
-        alembic upgrade head
-        alembic downgrade base
-        alembic upgrade head
-        alembic upgrade head
-        alembic check
-        python -m ruff check .
-        python -m mypy al1s
-        python -m pytest
+    volumes:
+      - type: bind
+        source: ../../automation-tests
+        target: /workspace/automation-tests
+        read_only: true
+        bind: {create_host_path: false}
+    command: ["/bin/sh", "/workspace/automation-tests/deployment/verify-execution-kernel.sh"]
     depends_on:
       execution-test-db-init:
         condition: service_completed_successfully

@@ -1,34 +1,51 @@
 # AL-1S Platform Backend
 
-全新平台后端项目，包含平台内核、执行、Maa内容、通知等模块，不包含旧平台业务兼容层。
-完整源码与统一部署入口见[平台 README](../../README.md)。本 README 只说明本地检查和构建，不维护现场版本。
+The platform application on `main` is the Rust Cargo workspace in this directory.
+`crates/al1s/` owns the platform runtime and HTTP/WS routes; `crates/maa-script/`
+provides the `al1s-maa` script library. The Vue frontend is packaged with the Rust app.
+See the [platform entrypoint](../../README.md) and [deployment guide](../../al1s-deployment/README.md).
 
-## 本地检查
+## Local checks
 
-```powershell
-python -m pip install -e ".[dev]"
-python -m pytest
-python -m ruff check .
-python -m mypy al1s
-```
-
-`requirements.lock` 和 `requirements-dev.lock` 是容器构建使用的已解析版本；
-`pyproject.toml` 保留依赖意图。升级依赖时两者必须一起评审和验证。
-
-生产运行由 `al1s-deployment/` 统一编排。数据库结构只允许通过 Alembic 迁移。
-
-## 容器构建
-
-从本目录执行，只构建后端 API 镜像：
+Use Rust 1.100 or later and the checked-in `Cargo.lock`. From this directory:
 
 ```sh
-docker build --target runtime -t al1s-backend:local .
+cargo check --workspace --locked
+cargo nextest run --workspace --locked --no-tests fail
 ```
 
-该镜像监听 `8000` 并运行 Uvicorn；需另外配置 PostgreSQL、S3 和 MQTT，并先执行 Alembic 迁移。`.env.example` 仅作配置参考，真实秘密放本机环境文件或部署秘密存储。
-
-完整平台镜像包含前端和受 Supervisor 管理的平台 worker，从平台仓库根目录执行：
+With cached dependencies, add `--offline`. Some integration cases are explicitly
+ignored because they require isolated PostgreSQL, containers, or external adapters;
+their absence is not acceptance of those paths. Regression cases and fixtures live
+in `../../automation-tests/`. From the platform workspace root, list them with:
 
 ```sh
-docker build -f al1s-deployment/platform/Dockerfile -t al1s-platform:local .
+ctest --test-dir automation-tests -N
 ```
+
+Run only the selected gate after preparing its documented prerequisites. The
+Python `al1s/` tree remains available for migration, ops compatibility and reference
+checks. `requirements.lock`, `requirements-dev.lock` and `pyproject.toml` describe
+those Python tools, not the Rust application's dependency graph. Review dependency
+intent and the resolved Python lockfiles together when upgrading these tools.
+
+## Container build
+
+Run these commands from the **platform workspace root**, using the explicit targets:
+
+```sh
+docker build -f al1s-deployment/platform/Dockerfile --target rust-runtime -t al1s-platform-app:local .
+docker build -f al1s-deployment/platform/Dockerfile --target migration -t al1s-platform-migrate:local .
+```
+
+The Rust image runs `al1s serve`, includes Vue static assets and uses `al1s healthcheck`.
+It exposes HTTP port 8000 and UDP log ingestion on 15144. The app runtime contains
+neither Python nor Supervisor. Use `al1s s3-init` for the existing storage initializer.
+
+The current migration path still uses the dedicated Alembic image and preserves
+`alembic_version` and the full upgrade chain. Run the compatible migration job before
+app readiness on fresh installations or schema-changing upgrades. The Dockerfile's
+legacy `runtime` target and this directory's older Python Dockerfile are not the Rust
+app target; select `rust-runtime` explicitly. Building an image does not start it,
+migrate a database, or validate a running deployment. Keep real credentials in local
+environment files or deployment secret storage; `.env.example` contains placeholders.

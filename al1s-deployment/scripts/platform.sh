@@ -4,77 +4,91 @@ set -eu
 command_name="${1:-start}"
 deployment_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 workspace_root="$(dirname "$deployment_root")"
-compose_file="$deployment_root/compose/compose.unified.yaml"
-tls_compose_file="$deployment_root/compose/compose.tls.yaml"
-env_file="$deployment_root/.env"
-tls_env_file="$deployment_root/.env.tls"
-
-if [ ! -f "$env_file" ]; then
-  cp "$deployment_root/.env.example" "$env_file"
-  echo "Created .env from local-development defaults. Change credentials before non-local use." >&2
-fi
+manifest="$deployment_root/compose/compose.runtime.yaml"
 
 compose() {
-  docker compose --env-file "$env_file" -f "$compose_file" "$@"
+  docker compose -p al1s-platform -f "$manifest" \
+    --env-file "$deployment_root/.env" \
+    --env-file "$deployment_root/.env.tls" \
+    --env-file "$deployment_root/packages/linux/platform-host-manager.env" \
+    --env-file "$deployment_root/platform.env" \
+    --env-file "$deployment_root/component-images.env" \
+    --env-file "$deployment_root/.env.consolidation" \
+    --env-file "$deployment_root/.env.component-host" "$@"
 }
 
-tls_compose() {
-  docker compose --env-file "$env_file" --env-file "$tls_env_file" -f "$compose_file" -f "$tls_compose_file" "$@"
+running_names() {
+  docker ps --filter label=com.docker.compose.project=al1s-platform --format '{{.Names}}'
 }
 
-initialize_tls_env() {
-  if [ ! -f "$tls_env_file" ]; then
-    cp "$deployment_root/.env.tls.example" "$tls_env_file"
-    echo "Created .env.tls. Set its public DNS name/ports to match the generated server certificate." >&2
-  fi
-}
-
-assert_tls_assets() {
-  for name in ca.crt server.crt server.key; do
-    if [ ! -f "$deployment_root/compose/tls/generated/$name" ]; then
-      echo "Missing TLS asset: $deployment_root/compose/tls/generated/$name" >&2
-      exit 1
-    fi
+assert_rust_topology() {
+  for name in $1; do
+    case "$name" in
+      al1s-platform-app)
+        command=$(docker inspect --format '{{json .Config.Cmd}}' "$name")
+        if [ "$command" != '["/usr/local/bin/al1s","serve"]' ]; then
+          echo 'The pre-cut app is still running. Use the coordinated cutover procedure.' >&2
+          exit 1
+        fi
+        ;;
+      al1s-platform-db|al1s-platform-mqtt|al1s-platform-storage|al1s-platform-gateway|al1s-platform-ops) ;;
+      *)
+        echo 'Other platform containers are running. Use the coordinated cutover or recovery procedure.' >&2
+        exit 1
+        ;;
+    esac
   done
 }
 
-docker info >/dev/null
-cd "$workspace_root"
+assert_quiescent() {
+  operations="$deployment_root/packages/components/runtime/state/operations"
+  if [ ! -d "$operations" ]; then
+    echo 'Cannot verify component operation state.' >&2
+    exit 1
+  fi
+  python3 -I -c '
+import json
+import sys
+from pathlib import Path
+for path in Path(sys.argv[1]).glob("*.json"):
+    if json.loads(path.read_text(encoding="utf-8"))["state"] not in {"succeeded", "failed_safe"}:
+        sys.exit("Reconcile the unresolved component operation before continuing.")
+' "$operations"
+}
+
+start() {
+  running=$(running_names)
+  assert_rust_topology "$running"
+  assert_quiescent
+  compose up -d --no-build --no-deps --pull never --wait --wait-timeout 180 \
+    postgres mosquitto storage backend tls-gateway ops
+}
+
+stop() {
+  running=$(running_names)
+  assert_rust_topology "$running"
+  assert_quiescent
+  compose stop postgres mosquitto storage backend tls-gateway ops
+}
 
 case "$command_name" in
-  start)
-    compose up -d --build --wait
-    compose ps
-    echo "AL-1S Next: http://localhost:8180"
-    ;;
-  start-tls)
-    initialize_tls_env
-    assert_tls_assets
-    tls_compose up -d --build --wait
-    tls_compose ps
-    echo "AL-1S Next TLS: https://localhost:8443"
-    ;;
-  stop) compose down ;;
-  stop-tls)
-    initialize_tls_env
-    tls_compose down
-    ;;
-  restart)
-    compose down
-    compose up -d --build --wait
-    ;;
-  restart-tls)
-    initialize_tls_env
-    assert_tls_assets
-    tls_compose down
-    tls_compose up -d --build --wait
-    ;;
-  status) compose ps ;;
+  start|start-tls) start ;;
+  stop|stop-tls) stop ;;
+  restart|restart-tls) stop; start ;;
+  status) compose ps -a ;;
   logs) compose logs --tail 200 -f ;;
-  config) compose config ;;
-  config-tls)
-    initialize_tls_env
-    tls_compose config
+  config|config-tls) compose --profile tools config --quiet ;;
+  migrate)
+    running=$(running_names)
+    assert_rust_topology "$running"
+    assert_quiescent
+    for name in $running; do
+      if [ "$name" = 'al1s-platform-app' ]; then
+        echo 'Stop the app before the explicit Alembic job.' >&2
+        exit 1
+      fi
+    done
+    compose --profile tools run --rm --no-deps --pull never migrate
     ;;
   test)
     docker build --target test -t al1s-next-backend-test "$workspace_root/backend/al1s-backend"
@@ -82,9 +96,9 @@ case "$command_name" in
     docker build --target test -t al1s-next-frontend-test "$workspace_root/al1s-frontend"
     docker run --rm al1s-next-frontend-test
     ;;
-  kernel-test) "$deployment_root/scripts/test-platform-kernel.sh" ;;
+  kernel-test|execution-test) "$deployment_root/scripts/test-platform-kernel.sh" ;;
   *)
-    echo "Usage: $0 {start|start-tls|stop|stop-tls|restart|restart-tls|status|logs|config|config-tls|test|kernel-test}" >&2
+    echo "Usage: $0 {start|start-tls|stop|stop-tls|restart|restart-tls|status|logs|config|config-tls|migrate|test|kernel-test|execution-test}" >&2
     exit 2
     ;;
 esac

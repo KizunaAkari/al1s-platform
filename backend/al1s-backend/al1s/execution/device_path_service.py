@@ -32,6 +32,7 @@ class PathState:
     pending_control: bool
     editor_open: bool = False
     require_ocr: bool = False
+    pending_editor_same_holder: bool = False
 
 
 class PathTransaction(Protocol):
@@ -165,7 +166,7 @@ class DevicePathService:
             replaced
             and state.state == "active"
             and not state.pending_control
-            and not state.editor_open
+            and (not state.editor_open or state.pending_editor_same_holder)
         ):
             state.holder_instance = item.instance_id
             state.generation += 1

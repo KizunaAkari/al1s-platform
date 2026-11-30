@@ -1,4 +1,6 @@
 ARG PMHQ_BASE=linyuchen/pmhq@sha256:d69666ce55405c41ea270198ca9620743d13aa899fee49b4f8800c85cfb4f251
+FROM scratch AS image-search-browser-archive
+ADD --checksum=sha256:f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-headless-shell-linux64.zip /chrome.zip
 FROM ${PMHQ_BASE} AS complete
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv python3-dev build-essential libffi-dev libssl-dev fonts-noto-cjk ca-certificates \
@@ -6,6 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-venv py
 ENV PATH=/opt/al1s-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY --from=backend requirements.lock /tmp/requirements.lock
 RUN python -m pip install --no-cache-dir -r /tmp/requirements.lock supervisor==4.3.0
+RUN --mount=type=bind,from=image-search-browser-archive,source=/chrome.zip,target=/tmp/chrome.zip,readonly \
+    python -c "import pathlib,shutil,zipfile; p=pathlib.Path('/opt/al1s'); p.mkdir(parents=True,exist_ok=True); shutil.rmtree(p/'chromium',ignore_errors=True); zipfile.ZipFile('/tmp/chrome.zip').extractall(p); (p/'chrome-headless-shell-linux64').rename(p/'chromium'); (p/'chromium/chrome-headless-shell').chmod(0o755); (p/'chromium/chrome').symlink_to('chrome-headless-shell')" \
+ && command -v setpriv >/dev/null && ldd /opt/al1s/chromium/chrome > /tmp/chrome-ldd \
+ && ! grep -q 'not found' /tmp/chrome-ldd && rm /tmp/chrome-ldd
 COPY --from=llbot . /app/llbot/
 RUN python -c "import json,pathlib; p=pathlib.Path('/app/llbot/default_config.json'); config=json.loads(p.read_text()); config['webui']['host']=''; config['webui']['port']=3080; p.write_text(json.dumps(config))"
 RUN chmod +x /app/llbot/node /opt/pmhq && ln -s /app/llbot/node /usr/local/bin/node

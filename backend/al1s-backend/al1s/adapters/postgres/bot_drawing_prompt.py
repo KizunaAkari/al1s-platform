@@ -238,9 +238,17 @@ class DrawingPromptRepository:
             task.row_version += 1
             return profile.id, revision.revision
 
-    def finish_prompt_expansion(self, task_id, profile_id, revision, positive, negative):
+    def finish_prompt_expansion(self, task_id, profile_id, revision, positive, negative,
+                                model_prompt_output=None):
         if (not isinstance(positive, str) or not positive.strip() or not isinstance(negative, str)
                 or len(positive) + len(negative) > 2000):
+            raise ValueError("drawing_wish_invalid")
+        if (model_prompt_output is not None and (not isinstance(model_prompt_output, dict)
+                or set(model_prompt_output) != {"positive", "negative"}
+                or not isinstance(model_prompt_output["positive"], str)
+                or not isinstance(model_prompt_output["negative"], str)
+                or model_prompt_output["positive"] != positive
+                or model_prompt_output["negative"] not in negative)):
             raise ValueError("drawing_wish_invalid")
         with self.sessions.begin() as session:
             task = session.get(BotDrawingTaskRow, task_id, with_for_update=True)
@@ -250,6 +258,7 @@ class DrawingPromptRepository:
                     or task.prompt_profile_revision != revision):
                 raise ValueError("drawing_task_conflict")
             task.positive, task.negative = positive, negative
+            task.model_prompt_output = model_prompt_output
             task.prompt_status = "ready"
             task.processing_stage = "preparing_online" if task.endpoint_key == "openai-images" else "preparing_resources"
             task.row_version += 1

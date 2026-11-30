@@ -24,7 +24,7 @@ from .capabilities import compatible_inspection
 from .moderation import AuditDecision, MODEL_REVISION, POLICY_VERSION
 from .media import _image_format
 from .tagger import extract_tags, tag_workflow
-from .workflow import instantiate_workflow, managed_graph
+from .workflow import instantiate_workflow, managed_graph, workflow_prompts
 
 
 def _online_output_format(task):
@@ -119,6 +119,7 @@ class PreparedExecution:
     output_node: str | None = None
     adapter_version: str | None = None
     node_labels: dict[str, str] | None = None
+    submitted_prompt: dict | None = None
 
 
 class DrawingTaskRunner:
@@ -152,6 +153,38 @@ class DrawingTaskRunner:
 
     def progress(self, task_id):
         return self._progress_data.get(str(task_id))
+
+    async def queue_text(self, task_id=None):
+        lines = ["当前任务队列"]
+        queue = self.gpu_queue
+        if queue is None or queue.recovering:
+            lines.extend(["本地（共享 GPU）", "状态暂不可用"])
+        else:
+            active = queue.active is not None
+            total = int(active) + queue.pending
+            position = queue.position(str(task_id)) if task_id is not None else None
+            own = position if active or position is None else position - 1
+            if total:
+                lines.append("本地（共享 GPU）")
+            for index in range(total):
+                state = "处理中" if active and index == 0 else "等待中"
+                lines.append(f"{index + 1}. {state}" + ("（本次）" if index == own else ""))
+        try:
+            positions = await asyncio.to_thread(self.repository.online_positions)
+        except Exception:
+            positions = None
+        if positions is None:
+            lines.extend(["线上绘图", "状态暂不可用"])
+        elif positions:
+            lines.append("线上绘图")
+            for identity, index in sorted(positions.items(), key=lambda item: item[1]):
+                state = ("状态待核对" if self._online_needs_recovery else
+                         "处理中" if identity == str(self._online_task_id) else "等待中")
+                lines.append(f"{index + 1}. {state}"
+                             + ("（本次）" if identity == str(task_id) else ""))  # noqa: RUF001
+        if len(lines) == 1:
+            return "当前没有绘图任务。" if task_id is None else ""
+        return "\n".join(lines)
 
     async def _audit(self, body):
         async with self._audit_lock:
@@ -321,6 +354,9 @@ class DrawingTaskRunner:
         from .comfy import _image
 
         sent = False
+        provider_body_started = False
+        transport_started = False
+        proxy_connect_failed = False
         try:
             task = await asyncio.to_thread(self.repository.task_for_worker, task_id)
             output_format = _online_output_format(task)
@@ -362,17 +398,23 @@ class DrawingTaskRunner:
             proxy = existing_https_proxy() if config["network_mode"] == "proxy" else None
             if not await asyncio.to_thread(self.repository.online_task_allowed, task_id):
                 raise ValueError("drawing_scope_denied")
-            if not await asyncio.to_thread(self.repository.online_state, task_id, "submitting"):
+            if not await asyncio.to_thread(self.repository.online_state, task_id, "submitting",
+                                           {"engine": "openai", "text": prompt}):
                 return
 
-            async def trace(name, _info):
-                nonlocal sent
-                if name.endswith("send_request_body.complete") and not sent:
+            async def trace(name, info):
+                nonlocal sent, provider_body_started, proxy_connect_failed
+                if proxy and name.endswith("connect_tcp.failed"):
+                    proxy_connect_failed = True
+                if name.endswith("send_request_body.started"):
+                    provider_body_started = getattr(info.get("request"), "method", None) in {b"POST", "POST"}
+                elif name.endswith("send_request_body.complete") and provider_body_started and not sent:
                     sent = await asyncio.to_thread(self.repository.online_state, task_id, "sent")
 
             endpoint = (config["base_url"] or "https://api.openai.com/v1").rstrip("/")
             endpoint += "/images/edits" if files else "/images/generations"
             timeout = httpx.Timeout(300.0, connect=15.0, write=30.0)
+            transport_started = True
             async with asyncio.timeout(300), httpx.AsyncClient(
                     proxy=proxy, trust_env=False, timeout=timeout, follow_redirects=False) as client:
                 kwargs = {"data": {key: str(value) for key, value in params.items()}, "files": files} if files else {"json": params}
@@ -390,6 +432,7 @@ class DrawingTaskRunner:
                         if len(payload) + len(chunk) > 12 * 1024 * 1024:
                             raise ValueError("drawing_online_output_invalid")
                         payload.extend(chunk)
+            transport_started = False
             data = json.loads(payload)
             images = data.get("data") if isinstance(data, dict) else None
             encoded = images[0].get("b64_json") if isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict) else None
@@ -422,8 +465,31 @@ class DrawingTaskRunner:
             raise
         except httpx.HTTPStatusError:
             await asyncio.to_thread(self.repository.fail_online, task_id, "drawing_online_rejected", "failed")
-        except (httpx.HTTPError, OSError, TimeoutError):
-            await asyncio.to_thread(self.repository.fail_online, task_id, "drawing_online_unknown", "unknown")
+        except (httpx.HTTPError, OSError, TimeoutError) as error:
+            code = "drawing_online_unknown"
+            if transport_started:
+                if isinstance(error, httpx.ConnectTimeout):
+                    code = "drawing_online_connect_timeout"
+                elif isinstance(error, httpx.ReadTimeout):
+                    code = "drawing_online_read_timeout"
+                elif isinstance(error, httpx.WriteTimeout):
+                    code = "drawing_online_write_timeout"
+                elif isinstance(error, httpx.PoolTimeout):
+                    code = "drawing_online_pool_timeout"
+                elif isinstance(error, (httpx.TimeoutException, TimeoutError)):
+                    code = "drawing_online_timeout"
+                elif isinstance(error, httpx.ProxyError) or (proxy_connect_failed and isinstance(error, httpx.ConnectError)):
+                    code = "drawing_online_proxy_error"
+                elif isinstance(error, httpx.ConnectError):
+                    code = "drawing_online_connect_error"
+                elif isinstance(error, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError,
+                                        ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                    code = "drawing_online_disconnected"
+                else:
+                    code = "drawing_online_network_error"
+                logging.getLogger(__name__).warning("drawing_online_transport_failed task_id=%s code=%s exception=%s",
+                                                    task_id, code, type(error).__name__)
+            await asyncio.to_thread(self.repository.fail_online, task_id, code, "unknown")
         except (ValueError, TypeError, KeyError) as error:
             reason = str(error)
             code = ("drawing_online_proxy_unavailable" if reason in {"ai_proxy_unavailable", "ai_proxy_credentials_unsupported"} else
@@ -633,7 +699,9 @@ class DrawingTaskRunner:
         return PreparedExecution(managed.graph, managed.graph_hash,
             sorted({item["class_type"] for item in execution.graph.values()}), dependencies["assets"], signature,
             managed.output.node_id, dependencies["adapter"],
-            {key: value["class_type"] for key, value in workflow.source_graph.items()})
+            {key: value["class_type"] for key, value in workflow.source_graph.items()},
+            workflow_prompts(workflow.bindings, task["positive"], task["negative"] or "",
+                             mode=task.get("audit_mode") or "green"))
 
     async def _expand_prompt(self, task_id):
         try:
@@ -643,11 +711,11 @@ class DrawingTaskRunner:
                                   lora_keys=tuple(task.get("requested_lora_keys") or ()))
             positive_text, marked_negative = split_negative_marker(task["wish_text"])
             user_text = positive_text if marked_negative and marked_negative in intent.negative else task["wish_text"]
-            positive, negative = await self.prompt_model.expand_drawing(
+            positive, negative, model_prompt = await self.prompt_model.expand_drawing(
                 task["service_id"], profile_id, revision, user_text, intent,
                 workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [])
             await asyncio.to_thread(self.repository.finish_prompt_expansion,
-                                    task_id, profile_id, revision, positive, negative)
+                                    task_id, profile_id, revision, positive, negative, model_prompt)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -816,7 +884,9 @@ class DrawingTaskRunner:
                 if execution.execution_hash != task["execution_hash"]:
                     raise ValueError("drawing_execution_changed")
                 await self._start_progress(task, client, execution)
-                version = await asyncio.to_thread(self.repository.begin_submit, task_id, expected_version=task["row_version"])
+                version = await asyncio.to_thread(self.repository.begin_submit, task_id,
+                                                  expected_version=task["row_version"],
+                                                  submitted_prompt=execution.submitted_prompt)
                 try:
                     receipt = await client.submit(task["prompt_id"], task["service_id"], task["operation"],
                                                   task["execution_hash"], execution.graph)
@@ -1050,35 +1120,9 @@ class DrawingTaskRunner:
             config_version=task["drawing_version"], deadline=datetime.now(UTC) + timedelta(seconds=30))
         guard, root = None, None
         if kind == "notice":
-            lines = ["当前任务队列"]
-            queue = self.gpu_queue
-            if queue is None or queue.recovering:
-                lines.extend(["本地（共享 GPU）", "状态暂不可用"])
-            else:
-                active = queue.active is not None
-                total = int(active) + queue.pending
-                position = queue.position(str(task_id))
-                own = position if active or position is None else position - 1
-                if total:
-                    lines.append("本地（共享 GPU）")
-                for index in range(total):
-                    state = "处理中" if active and index == 0 else "等待中"
-                    lines.append(f"{index + 1}. {state}" + ("（本次）" if index == own else ""))
-            try:
-                positions = await asyncio.to_thread(self.repository.online_positions)
-            except Exception:
-                positions = None
-            if positions is None:
-                lines.extend(["线上绘图", "状态暂不可用"])
-            elif positions:
-                lines.append("线上绘图")
-                for identity, index in sorted(positions.items(), key=lambda item: item[1]):
-                    state = ("状态待核对" if self._online_needs_recovery else
-                             "处理中" if identity == str(self._online_task_id) else "等待中")
-                    lines.append(f"{index + 1}. {state}" + ("（本次）" if identity == str(task_id) else ""))
-            if len(lines) == 1:
+            text = await self.queue_text(task_id)
+            if not text:
                 return
-            text = "\n".join(lines)
             if task.get("route_reason") == "lora_unmatched":
                 text += " 未匹配的 LoRA 已忽略，使用默认工作流。"
             parts = [{"type": "text", "text": text}]
@@ -1094,6 +1138,12 @@ class DrawingTaskRunner:
                 "drawing_audit_blocked": "生成结果未通过本群的绿色模式审核。",
                 "drawing_audit_unknown": "图片审核暂不可用或无法确认，本次未发送图片。",
                 "drawing_negative_unsupported": "绿色模式需要工作流配置负面提示词入口，请联系管理员。",
+                "drawing_stage_invalid": ("请按（编辑）内容（补全）内容填写两个阶段，"  # noqa: RUF001
+                                          "负面条件放在最后。"),
+                "drawing_stage_unsupported": "当前工作流不支持分阶段提示词。",
+                "drawing_upscale_prompt_unsupported": ("纯放大只处理图片，"  # noqa: RUF001
+                                                        "不支持分阶段或负面提示词。"),
+                "drawing_dimensions_invalid": "放大后的图片尺寸超过限制，请缩小原图或放大倍数。",  # noqa: RUF001
                 "drawing_mode_changed_retry": "本群已切换为绿色模式，请重新发送绘图请求。",
                 "drawing_prompt_model_unconfigured": "请先在 AI 绘图通用设置中选择许愿提示词模型。",
                 "drawing_llm_timeout": "绘图提示词模型响应超时，请稍后重试。",
@@ -1107,6 +1157,15 @@ class DrawingTaskRunner:
                 "drawing_online_model_unavailable": "线上绘图模型不可用，请联系管理员检查模型及权限。",
                 "drawing_online_access_denied": "线上绘图服务拒绝访问，请联系管理员检查权限。",
                 "drawing_online_org_verification": "线上绘图需要完成组织验证，请联系管理员检查。",
+                "drawing_online_proxy_error": "线上绘图代理连接异常，结果暂时无法确认，请联系管理员。",
+                "drawing_online_connect_timeout": "线上绘图连接超时，结果暂时无法确认，请联系管理员。",
+                "drawing_online_read_timeout": "线上绘图响应超时，结果暂时无法确认，请联系管理员。",
+                "drawing_online_write_timeout": "线上绘图发送超时，结果暂时无法确认，请联系管理员。",
+                "drawing_online_pool_timeout": "线上绘图等待连接超时，结果暂时无法确认，请联系管理员。",
+                "drawing_online_timeout": "线上绘图请求超时，结果暂时无法确认，请联系管理员。",
+                "drawing_online_disconnected": "线上绘图连接中断或响应异常，结果暂时无法确认，请联系管理员。",
+                "drawing_online_connect_error": "线上绘图连接失败，结果暂时无法确认，请联系管理员。",
+                "drawing_online_network_error": "线上绘图传输异常，结果暂时无法确认，请联系管理员。",
                 "drawing_online_unknown": "线上绘图结果暂时无法确认，请联系管理员。",
                 "drawing_online_output_invalid": "线上绘图服务返回的图片无法使用，请联系管理员检查。",
                 "drawing_online_unconfigured": "线上绘图尚未配置密钥，请联系管理员。",

@@ -8,7 +8,11 @@ from uuid import uuid5
 
 import httpx
 from al1s.bot_ai.contracts import AiEnvelope
-from al1s.bot_ai.drawing_inference import decode_interpretation, explicit_prompt, explicit_tag_prompt, split_negative_marker
+from al1s.bot_ai.drawing_inference import (
+    decode_interpretation, explicit_prompt, explicit_stage_prompt, explicit_tag_prompt,
+    split_negative_marker, split_stage_prompt,
+)
+from al1s.bot_drawing.contracts import PromptIntent
 from al1s.meme_workshop.onebot import identity
 from .commands import DrawingParseError, parse_drawing_event, resolve_reference
 
@@ -68,7 +72,7 @@ class DrawingService:
                 await self._send_control(row, client, command, version, key, receipt)
                 return
             key, receipt = await asyncio.to_thread(self.repository.claim_control, row.service_id, command.source,
-                command.self_id, action, "该工作流未启用或尚未完成验证，请使用 /wf 查看。")
+                command.self_id, action, "该工作流未启用或尚未完成验证。")
         await self._send_control(row, client, command, version, key, receipt)
 
     async def _send_control(self, row, client, command, version, key, receipt):
@@ -85,18 +89,30 @@ class DrawingService:
     async def _workflow(self, row, client, command, version):
         number = command.workflow_number
         if number is None:
-            presets = await asyncio.to_thread(self.repository.list_scope_presets, row.service_id, command.source)
-            presets = [item for item in presets if item.get("engine", "comfy") == "comfy"]
-            lines = [f"#{item['number']} {item['name']}（{'文生图' if item['kind'] == 'txt2img' else '图生图'}，"
-                     f"{'可用' if item['enabled'] and item['validation_state'] == 'ready' else '未就绪'}）"
-                     for item in presets]
-            text = "工作流：\n" + "\n".join(lines) if lines else "当前没有可用的工作流。"
-            text += "\n发送 /wfN 描述 直接绘图；回复单图发送 /p2p 描述 可用默认图生图。"
-            await self._control(row, client, command, version, "/wf", text)
-        else:
-            text = ("已重置个人工作流选择。" if number == 0 else
-                    f"已选择工作流 #{number}。实际绘图请在同一条消息发送 /wf{number} 描述。")
-            await self._control(row, client, command, version, f"/wf{number}", text, workflow_number=number)
+            return
+        text = "已重置个人工作流选择。" if number == 0 else f"已选择工作流 #{number}。"
+        await self._control(row, client, command, version, f"/wf{number}", text,
+                            workflow_number=number)
+
+    async def _help(self, row, client, command, version):
+        presets = await asyncio.to_thread(self.repository.list_scope_presets,
+                                          row.service_id, command.source)
+        mode = await asyncio.to_thread(self.repository.current_mode,
+                                       row.service_id, command.source, version)
+        lines = ["AI 绘图", "R18 模式：" + ("开启" if mode == "r18" else "关闭")]  # noqa: RUF001
+        for item in presets:
+            if not item["enabled"] or item["validation_state"] != "ready":
+                continue
+            engine = item.get("engine", "comfy")
+            prefix = ("gpt" if engine == "openai" else
+                      "p2p" if engine == "comfy" and item["kind"] == "image_edit" else
+                      "wf" if engine == "comfy" and item["kind"] == "txt2img" else None)
+            if prefix:
+                lines.append(f"/{prefix}{item['number']} {item['name']}")
+        if len(lines) == 2:
+            lines.append("当前会话没有可用工作流。")
+        lines.extend(["图生图请回复一张图片并填写描述。", "/work 查看任务队列"])
+        await self._control(row, client, command, version, "/help绘图", "\n".join(lines))
 
     @staticmethod
     def _task_id(service_id, command):
@@ -151,6 +167,7 @@ class DrawingService:
 
     async def submit_preview(self, service_id, preset_id, *, positive, negative, mode, image,
                              expected_version, operation_id):
+        prompt_input = {"text": positive, "negative": negative}
         positive, marked_negative = split_negative_marker(positive)
         if not isinstance(negative, str):
             raise ValueError("drawing_request_invalid")
@@ -164,7 +181,10 @@ class DrawingService:
             return await self._admit_online_queued(task_id, lambda: self._admit_with_input(task_id, image,
                 lambda fields: self.repository.admit_online(service_id, preset_id=preset_id,
                     expected_version=expected_version, operation_id=operation_id, positive=positive,
-                    negative=negative, mode=mode, **fields)))
+                    negative=negative, mode=mode, prompt_input=prompt_input, **fields)))
+        stages = split_stage_prompt(positive)
+        if stages:
+            positive = f"【编辑】{stages[0]}\n【补全】{stages[1]}"
         if (preset["kind"] == "image_edit") != (image is not None):
             raise ValueError("drawing_image_required")
         task_id = uuid5(service_id, "drawing-preview:" + operation_id)
@@ -172,7 +192,7 @@ class DrawingService:
         return await self._admit_queued(task_id, None, lambda: self._admit_with_input(task_id, image,
             lambda fields: self.repository.admit_preview(service_id, preset_id, ENDPOINT_KEY,
                 positive=positive, negative=negative, seed=seed, mode=mode, expected_version=expected_version,
-                operation_id=operation_id, **fields)))
+                operation_id=operation_id, prompt_input=prompt_input, **fields)))
 
     async def accept(self, row, client, event) -> bool:
         own = identity(event.get("self_id")) if isinstance(event, dict) else None
@@ -208,11 +228,20 @@ class DrawingService:
                         'tag': '请回复当前会话的一张图片并发送 /tag；群聊中还需要 @机器人。',
                         'workflow': '工作流切换指令不需要附带图片或引用。',
                         'workflow_draw': '请发送 /wf编号 描述；图生图可回复当前会话中的单张图片。',
-                        'online_draw': '请发送 /gpt 描述 或 /gpt编号 描述。'}
+                        'online_draw': '请发送 /gpt 描述 或 /gpt编号 描述。',
+                        'help': '绘图帮助不需要附带图片或引用。',
+                        'queue': '查询队列不需要附带图片或引用。'}
             await self._control(row, client, command, version, 'drawing_error', messages[command.operation])
             return True
         if command.operation == "workflow":
             await self._workflow(row, client, command, version)
+            return True
+        if command.operation == "help":
+            await self._help(row, client, command, version)
+            return True
+        if command.operation == "queue":
+            await self._control(row, client, command, version, "/work",
+                                await self.runner.queue_text())
             return True
         if command.operation == "tag" and not command.reference_message_id:
             await self._control(row, client, command, version, "/tag", "请回复当前会话的一张图片并发送 /tag；群聊中还需要 @机器人。")
@@ -242,6 +271,7 @@ class DrawingService:
                     lambda fields: self.repository.admit_online(row.service_id, source=command.source,
                         bot_self_id=command.self_id, preset_number=command.workflow_number,
                         positive=positive, negative=negative, reference_message_id=command.reference_message_id,
+                        prompt_input={"text": command.prompt, "negative": ""},
                         **original, **fields)))
                 return True
             else:
@@ -259,6 +289,10 @@ class DrawingService:
                 "drawing_route_changed": "工作流或绘图配置刚刚发生变化，请重新发送。",
                 "drawing_negative_unclear": "请把直接提示词写成“正面：…… 负面：……”，以免误分条件。",
                 "drawing_intent_invalid": "无法识别绘图要求，请换一种说法后重试。",
+                "drawing_stage_invalid": ("请按（编辑）内容（补全）内容填写两个阶段，"  # noqa: RUF001
+                                          "负面条件放在最后。"),
+                "drawing_upscale_prompt_unsupported": ("纯放大只处理图片，"  # noqa: RUF001
+                                                        "不支持分阶段或负面提示词。"),
                 "drawing_wish_invalid": "整理绘图描述失败，请换一种说法后重试。",
                 "drawing_llm_timeout": "绘图提示词模型响应超时，请稍后重试。",
                 "drawing_llm_provider_error": "绘图提示词模型请求失败，请检查模型配置或网络后重试。",
@@ -287,15 +321,24 @@ class DrawingService:
         version = settings["applied_version"]
         presets = await asyncio.to_thread(self.repository.list_presets, row.service_id)
         aliases = list(dict.fromkeys(alias for preset in presets for alias in preset["lora_keys"]))
-        direct = (explicit_prompt(command.prompt, aliases, allow_english=True)
-                  or explicit_tag_prompt(command.prompt, aliases))
+        selected = next((preset for preset in presets
+                         if preset["number"] == command.workflow_number), None)
+        if command.workflow_number is not None and selected and selected.get("promptless"):
+            positive, negative = split_negative_marker(command.prompt)
+            if negative or split_stage_prompt(positive):
+                raise ValueError("drawing_upscale_prompt_unsupported")
+            direct = PromptIntent(mode="direct", positive=positive.strip(), negative="")
+        else:
+            direct = (explicit_stage_prompt(command.prompt, aliases)
+                      or explicit_prompt(command.prompt, aliases, allow_english=True)
+                      or explicit_tag_prompt(command.prompt, aliases))
         initial_mode = await asyncio.to_thread(self.repository.current_mode, row.service_id, command.source, version)
         intent = direct or decode_interpretation(
             json.dumps({"mode": "wish", "lora_keys": []}), command.prompt,
-            aliases if command.operation == "workflow_draw" else [])
+            aliases if command.workflow_number is not None else [])
         kind = "image_edit" if body is not None else "txt2img"
-        route_options = ({"workflow_number": command.workflow_number} if command.operation == "workflow_draw"
-                         else {"force_default": True})
+        route_options = ({"workflow_number": command.workflow_number}
+                         if command.workflow_number is not None else {"force_default": True})
         prepared = await asyncio.to_thread(self.repository.prepare_route, row.service_id, command.source, intent,
                                            kind, **route_options)
         if prepared.group_mode != initial_mode:
@@ -304,7 +347,7 @@ class DrawingService:
         if decision.status != "selected":
             text = ("所选工作流与图片类型不匹配：图生图请附带或回复单张图片，文生图请不带图片。"
                     if decision.status == "kind_mismatch" else
-                    "所选工作流或默认图生图不可用，请用 /wf 查看。")
+                    "所选工作流或默认图生图不可用。")
             await self._control(row, client, command, version, "drawing_route", text)
             return True
         positive, negative = intent.positive, intent.negative
@@ -315,5 +358,6 @@ class DrawingService:
             lambda fields: self.repository.admit(row.service_id, command.source, command.self_id,
                 ENDPOINT_KEY, prepared, positive=positive, negative=negative, seed=seed, **fields,
                 reference_message_id=command.reference_message_id,
-                wish_text=command.prompt if intent.mode == "wish" else None)))
+                wish_text=command.prompt if intent.mode == "wish" else None,
+                prompt_input={"text": command.prompt, "negative": ""})))
         return True

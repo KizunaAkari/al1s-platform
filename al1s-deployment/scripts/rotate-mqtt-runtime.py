@@ -34,16 +34,17 @@ def require_quiesced() -> None:
         ["supervisorctl", "-c", "/etc/al1s/supervisord.conf", "status"],
         capture_output=True, text=True, check=False,
     )
-    expected = {
-        "api", "events", "media", "notifications", "release-verifier",
-        "scheduler", "terminal-monitor",
-    }
+    expected = (
+        {"api", "events", "media", "notifications", "release-verifier",
+         "scheduler", "terminal-monitor"},
+        {"api", "communications", "scheduler", "maintenance"},
+    )
     states = {
         parts[0]: parts[1]
         for line in result.stdout.splitlines()
         if len(parts := line.split()) >= 2
     }
-    if result.returncode not in {0, 1, 3} or set(states) != expected or any(
+    if result.returncode not in {0, 1, 3} or set(states) not in expected or any(
         state != "STOPPED" for state in states.values()
     ):
         raise RuntimeError("stop all platform application processes before applying")

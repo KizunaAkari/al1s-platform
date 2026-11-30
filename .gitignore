@@ -10,6 +10,7 @@
 /.codex-diagnostics/
 /.tool-cache/
 /.terminal-assets/
+/weights/
 /.test-tmp/
 /Ultralytics/
 /*.pt
@@ -22,6 +23,8 @@ __pycache__/
 venv/
 .mypy_cache/
 .pytest_cache/
+/Testing/
+/automation-tests/Testing/
 .ruff_cache/
 .gradle/
 .idea/

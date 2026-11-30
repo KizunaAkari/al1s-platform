@@ -24,13 +24,18 @@ class OutputBinding(_Contract):
 
 
 class InputBindings(_Contract):
-    positive: PortBinding
+    positive: PortBinding | None = None
     negative: PortBinding | None = None
     positive_prefix: str = Field(default="", max_length=24000)
     negative_prefix: str = Field(default="", max_length=24000)
     image: PortBinding | None = None
     seed: PortBinding | None = None
     output: OutputBinding
+    secondary_positive: PortBinding | None = None
+    secondary_negative: PortBinding | None = None
+    secondary_seed: PortBinding | None = None
+    secondary_positive_prefix: str = Field(default="", max_length=24000)
+    secondary_negative_prefix: str = Field(default="", max_length=24000)
 
 
 class InputCapability(_Contract):
@@ -106,7 +111,7 @@ class RouteDecision(_Contract):
 class DrawingCommand:
     source: CommandSource
     self_id: str
-    operation: Literal["workflow_draw", "workflow", "tag", "p2p", "online_draw"]
+    operation: Literal["workflow_draw", "workflow", "tag", "p2p", "online_draw", "help", "queue"]
     prompt: str
     workflow_number: int | None
     image_reference: str | None

@@ -28,12 +28,8 @@ from al1s.notifications.security import FernetSecretCipher
 from al1s.notifications.service import NotificationService, UowFactory
 
 
-def main() -> None:
-    configure_logging()
+def run(stop: Event) -> None:
     settings = get_settings()
-    stop = Event()
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, lambda _signum, _frame: stop.set())
     engine = create_database_engine(settings)
     sessions = create_session_factory(engine)
     broker = MosquittoDynamicSecurityBroker(
@@ -107,6 +103,14 @@ def main() -> None:
     finally:
         publisher.close()
         engine.dispose()
+
+
+def main() -> None:
+    configure_logging()
+    stop = Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda _signum, _frame: stop.set())
+    run(stop)
 
 
 if __name__ == "__main__":

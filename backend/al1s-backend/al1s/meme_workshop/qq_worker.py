@@ -3,11 +3,11 @@ import contextlib
 import json
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID
-import unicodedata
 
 import structlog
 from websockets.asyncio.client import ClientConnection, connect
@@ -57,7 +57,8 @@ def _is_drawing_command(event: object) -> bool:
                    if isinstance(part, dict) and part.get("type") == "text"
                    and isinstance(part.get("data"), dict) and isinstance(part["data"].get("text"), str))
     body = unicodedata.normalize("NFKC", body).strip()
-    return bool(re.match(r"^/(?:wf[0-9]{0,9}|gpt[0-9]{0,9}|p2p|tag)(?:\s|$)", body, re.IGNORECASE))
+    return bool(re.match(r"^/(?:wf[0-9]{0,9}|gpt[0-9]{0,9}|p2p[0-9]{0,9}|tag|help绘图|work)"
+                         r"(?:\s|$)", body, re.IGNORECASE))
 
 
 class QqWorker:
@@ -85,6 +86,7 @@ class QqWorker:
         self._freqtrade_adapter = freqtrade_adapter
         self._ai_adapter = ai_adapter
         self._drawing_adapter = drawing_adapter
+        self._image_search_adapter = None
         self._quant_sender_task: asyncio.Task[None] | None = None
         self._clients: dict[UUID, OneBotClient] = {}
         self._quant_ids: set[UUID] = set()
@@ -127,6 +129,16 @@ class QqWorker:
         if current is not None and service_id in self._sockets and not self._stopped:
             return "connected"
         return "connecting"
+
+    async def refresh_image_search(self) -> None:
+        if self._image_search_adapter is not None:
+            await self._image_search_adapter.refresh()
+
+    async def test_image_search(self, service_id: UUID, engine: str, data: bytes) -> dict:
+        if self._image_search_adapter is None:
+            raise ValueError("image_search_runtime_unavailable")
+        return await self._image_search_adapter.test_engine(service_id, engine, data)
+
 
     async def refresh(self) -> None:
         if self._stopped or self._refreshing:
@@ -197,6 +209,17 @@ class QqWorker:
                             self.log.warning("drawing_qq_connection_conflict", service_id=str(row.service_id))
                 except Exception as exc:
                     self.log.warning("drawing_qq_configuration_unavailable", error=type(exc).__name__)
+            if self._image_search_adapter:
+                try:
+                    for row in await self._image_search_adapter.refresh():
+                        existing = desired.get(row.service_id)
+                        if existing is None or (existing.event_url == row.event_url
+                                                and existing.base_url == row.base_url):
+                            desired.setdefault(row.service_id, row)
+                        else:
+                            self.log.warning("image_search_qq_connection_conflict", service_id=str(row.service_id))
+                except Exception as exc:
+                    self.log.warning("image_search_qq_configuration_unavailable", error=type(exc).__name__)
             templates = await asyncio.to_thread(
                 self.workshop.repository.list_templates, limit=500, enabled_only=True
             )
@@ -373,7 +396,8 @@ class QqWorker:
 
     def _reserve_ai_admission(self, service_id: UUID, event: object):
         if (not self._ai_adapter or not isinstance(event, dict) or event.get("post_type") != "message"
-                or _is_drawing_command(event)):
+                or _is_drawing_command(event)
+                or (self._image_search_adapter and self._image_search_adapter.matches(service_id, event))):
             return None
         kind = event.get("message_type")
         target = identity(event.get("group_id") if kind == "group" else event.get("user_id"))
@@ -455,6 +479,11 @@ class QqWorker:
                     self._quant_tasks.add(task)
                     task.add_done_callback(self._quant_tasks.discard)
                 return
+        if self._image_search_adapter and self._image_search_adapter.matches(row.service_id, event):
+            if admission is not None:
+                admission[1]()
+            await self._image_search_adapter.accept(row, client, event)
+            return
         if _is_drawing_command(event):
             if self._drawing_adapter and (not self._ai_adapter or not self._ai_reserved(row.service_id, event)):
                 await self._drawing_adapter.accept(row, client, event)

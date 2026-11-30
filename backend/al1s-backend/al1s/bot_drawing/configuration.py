@@ -6,7 +6,16 @@ from uuid import UUID
 import httpx
 
 from al1s.bot_ai.managed.smart_contract import local_endpoint
-from .capabilities import _POLICIES, _V8, build_capabilities, compatible_inspection
+
+from .capabilities import (
+    _POLICIES,
+    _V8,
+    _V9,
+    _field,
+    _input_capability,
+    build_capabilities,
+    compatible_inspection,
+)
 from .comfy import DrawingComfyClient
 from .contracts import PresetDraft
 from .workflow import validate_workflow
@@ -84,7 +93,7 @@ class DrawingConfiguration:
         client = await self.client(service_id)
         try:
             state = await client.state()
-            if state.get("adapter") != _V8:
+            if state.get("adapter") not in {_V8, _V9}:
                 raise ValueError("drawing_resources_unsupported")
             await client.set_retention(service_id, version, settings["enabled"], settings["keep_drawing_warm"])
             await client.set_automatic(service_id, version, True)
@@ -135,8 +144,26 @@ class DrawingConfiguration:
         owner = "al1s-drawing-" + hashlib.sha256((service_id.hex + "|" + endpoint).encode()).hexdigest()[:24]
         return self.resource_factory(endpoint, owner, token)
 
+    async def loras(self, service_id: UUID) -> dict:
+        await asyncio.to_thread(self.repository.get_settings, service_id)
+        client = await self.client(service_id)
+        try:
+            info = await client.node_info(["LoraLoader"])
+            try:
+                descriptor = info["LoraLoader"]["input"]["required"]["lora_name"]
+            except (KeyError, TypeError):
+                raise ValueError("drawing_node_schema_invalid") from None
+            field = _input_capability(descriptor, _field("STRING", asset="loras"))
+            if field.choices is None or len(field.choices) > 5000 or any(
+                    not name or len(name) > 512 for name in field.choices):
+                raise ValueError("drawing_node_schema_invalid")
+            return {"items": list(field.choices)}
+        finally:
+            await client.close()
+
     async def save_preset(self, service_id: UUID, draft: PresetDraft, aliases: dict, *, enabled: bool,
-                          preset_id: UUID | None, expected_version: int, operation_id: str) -> dict:
+                          preset_id: UUID | None, expected_version: int, operation_id: str,
+                          number: int | None = None) -> dict:
         classes = _classes(draft)
         client = await self.client(service_id)
         try:
@@ -147,7 +174,9 @@ class DrawingConfiguration:
         finally:
             await client.close()
         result = await asyncio.to_thread(self.repository.save_preset, service_id, draft.name, workflow, aliases,
-            enabled=enabled, preset_id=preset_id, expected_version=expected_version, operation_id=operation_id)
+            enabled=enabled, preset_id=preset_id, expected_version=expected_version,
+            operation_id=operation_id,
+            **({"number": number} if number is not None else {}))
         return result.json_dict()
 
     async def check_preset(self, service_id: UUID, preset_id: UUID, expected_version: int, operation_id: str) -> dict:

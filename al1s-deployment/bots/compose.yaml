@@ -23,6 +23,7 @@ services:
     container_name: al1s-bot-qq
     logging: *retained-syslog
     restart: unless-stopped
+    stop_grace_period: 160s
     init: true
     environment:
       <<: *meme-runtime

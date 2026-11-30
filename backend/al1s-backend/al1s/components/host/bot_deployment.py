@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from al1s.components.bot_contracts import BotAlias
+from al1s.components.bot_contracts import QQ_STOP_GRACE_SECONDS, BotAlias
 from al1s.components.host.commands import CommandRunner
 from al1s.components.host.contracts import JsonObject
 from al1s.components.host.journal import HostJournal
@@ -163,7 +163,9 @@ class BotDeployment:
         os.replace(temporary, path)
 
     def stop(self, alias: BotAlias) -> None:
-        self.runner.run([*self.args(alias), "stop", "-t", "30", SERVICES[alias]], 60)
+        grace = QQ_STOP_GRACE_SECONDS if alias == "qq" else 30
+        timeout = grace + 20 if alias == "qq" else 60
+        self.runner.run([*self.args(alias), "stop", "-t", str(grace), SERVICES[alias]], timeout)
 
     def start(self, alias: BotAlias) -> None:
         self.runner.run(

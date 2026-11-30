@@ -27,6 +27,10 @@
                     {
                         "name":  "al1s-deployment",
                         "path":  "al1s-deployment"
+                    },
+                    {
+                        "name":  "automation-tests",
+                        "path":  "automation-tests"
                     }
                 ],
     "settings":  {

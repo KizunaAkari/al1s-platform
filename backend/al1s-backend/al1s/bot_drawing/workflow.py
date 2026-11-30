@@ -7,9 +7,11 @@ from dataclasses import asdict
 from pathlib import PureWindowsPath
 from uuid import UUID
 
+from al1s.bot_ai.drawing_inference import split_stage_prompt
+
 from .contracts import (
-    AssetDependency, ExecutionGraph, InputCapability, OutputBinding, PortBinding, PresetDraft,
-    ValidatedWorkflow, WorkflowCapabilities,
+    AssetDependency, ExecutionGraph, InputBindings, InputCapability, OutputBinding,
+    PortBinding, PresetDraft, ValidatedWorkflow, WorkflowCapabilities,
 )
 from .media import MAX_IMAGE_DATA, validate_image_data
 
@@ -118,10 +120,21 @@ def _check_dag(dependencies: dict[str, set[str]], output: str) -> None:
         raise ValueError("drawing_disconnected_node")
 
 
+def _bindings_snapshot(bindings: InputBindings) -> dict:
+    value = bindings.model_dump(mode="json")
+    for key in ("secondary_positive", "secondary_negative", "secondary_seed"):
+        if value[key] is None:
+            value.pop(key)
+    for key in ("secondary_positive_prefix", "secondary_negative_prefix"):
+        if not value[key]:
+            value.pop(key)
+    return value
+
+
 def _snapshot(workflow: ValidatedWorkflow) -> dict:
     return {"kind": workflow.kind, "source_graph": workflow.source_graph, "graph": workflow.graph,
-            "bindings": workflow.bindings.model_dump(mode="json"),
-            "source_bindings": (workflow.source_bindings or workflow.bindings).model_dump(mode="json"),
+            "bindings": _bindings_snapshot(workflow.bindings),
+            "source_bindings": _bindings_snapshot(workflow.source_bindings or workflow.bindings),
             "adapter_version": workflow.adapter_version,
             "output_prefix": workflow.output_prefix.model_dump(mode="json"),
             "manifest": [asdict(item) for item in workflow.manifest]}
@@ -160,10 +173,18 @@ def _check_qwen_edit(graph, draft, bindings):
     if not qwen:
         return
     samplers = [value for value in graph.values() if value["class_type"] == "KSampler"]
-    if len(qwen) != 1 or len(samplers) != 1 or draft.kind != "image_edit" or not bindings.image:
+    if len(qwen) != 1 or draft.kind != "image_edit" or not bindings.image:
         raise ValueError("drawing_qwen_edit_invalid")
     node_id, node = qwen[0]
-    values, sample = node["inputs"], samplers[0]["inputs"]
+    values = node["inputs"]
+    qwen_samplers = [(key, item["inputs"]) for key, item in graph.items()
+                     if item["class_type"] == "KSampler"
+                     and _link(item["inputs"].get("positive")) == (node_id, 0)
+                     and _link(item["inputs"].get("negative")) == (node_id, 1)
+                     and _link(item["inputs"].get("latent_image")) == (node_id, 2)]
+    if len(qwen_samplers) != 1:
+        raise ValueError("drawing_qwen_edit_invalid")
+    qwen_sampler_id, sample = qwen_samplers[0]
     clip = _link(values["clip"])
     vae = _link(values["vae"])
     if (bindings.positive != PortBinding(node_id=node_id, input_name="prompt")
@@ -179,6 +200,81 @@ def _check_qwen_edit(graph, draft, bindings):
             or type(sample["cfg"]) not in {int, float} or sample["cfg"] <= 1
             or sample["denoise"] != 1):
         raise ValueError("drawing_qwen_edit_invalid")
+    if bindings.secondary_positive is None:
+        if len(samplers) != 1:
+            raise ValueError("drawing_qwen_edit_invalid")
+        return
+    if len(samplers) != 2 or bindings.secondary_negative is None:
+        raise ValueError("drawing_qwen_edit_invalid")
+    others = [(key, item["inputs"]) for key, item in graph.items()
+              if item["class_type"] == "KSampler" and key != qwen_sampler_id]
+    second_id, second = others[0]
+    latent = _link(second.get("latent_image"))
+    encoded = graph.get(latent[0], {}) if latent and latent[1] == 0 else {}
+    pixels = _link(encoded.get("inputs", {}).get("pixels"))
+    decoded = graph.get(pixels[0], {}) if pixels and pixels[1] == 0 else {}
+    vae_input = _link(encoded.get("inputs", {}).get("vae"))
+    if (graph.get(bindings.secondary_positive.node_id, {}).get("class_type") != "CLIPTextEncode"
+            or bindings.secondary_positive.input_name != "text"
+            or graph.get(bindings.secondary_negative.node_id, {}).get("class_type")
+                != "CLIPTextEncode"
+            or bindings.secondary_negative.input_name != "text"
+            or _link(second.get("positive")) != (bindings.secondary_positive.node_id, 0)
+            or _link(second.get("negative")) != (bindings.secondary_negative.node_id, 0)
+            or encoded.get("class_type") != "VAEEncode" or decoded.get("class_type") != "VAEDecode"
+            or _link(decoded["inputs"].get("samples")) != (qwen_sampler_id, 0)
+            or _link(decoded["inputs"].get("vae")) != vae
+            or vae_input is None or vae_input[1] != 2
+            or graph.get(vae_input[0], {}).get("class_type") != "CheckpointLoaderSimple"
+            or (bindings.secondary_seed is not None and
+                bindings.secondary_seed != PortBinding(node_id=second_id, input_name="seed"))):
+        raise ValueError("drawing_qwen_edit_invalid")
+
+
+def _pure_upscale(graph, bindings) -> bool:
+    expected = {"ImageReceiver", "UpscaleModelLoader", "ImageUpscaleWithModel",
+                "ImageScaleBy", "SaveImage"}
+    if len(graph) != len(expected) or {node["class_type"] for node in graph.values()} != expected:
+        return False
+    nodes = {node["class_type"]: (key, node["inputs"]) for key, node in graph.items()}
+    receiver, loader = nodes["ImageReceiver"], nodes["UpscaleModelLoader"]
+    upscale, scale = nodes["ImageUpscaleWithModel"], nodes["ImageScaleBy"]
+    output = nodes["SaveImage"]
+    return bool(bindings.image and bindings.image.node_id == receiver[0]
+                and bindings.output.node_id == output[0]
+                and loader[1].get("model_name") == "RealESRGAN_x4plus_anime_6B.pth"
+                and _link(upscale[1].get("upscale_model")) == (loader[0], 0)
+                and _link(upscale[1].get("image")) == (receiver[0], 0)
+                and _link(scale[1].get("image")) == (upscale[0], 0)
+                and _link(output[1].get("images")) == (scale[0], 0))
+
+
+def _check_upscale_graph(graph, draft, bindings):
+    pure = _pure_upscale(graph, bindings)
+    for node in graph.values():
+        kind, inputs = node["class_type"], node["inputs"]
+        if kind == "ImageScaleBy" and not pure:
+            raise ValueError("drawing_upscale_invalid")
+        if kind == "LatentUpscaleBy":
+            link = _link(inputs.get("samples"))
+            sampler = graph.get(link[0], {}) if link and link[1] == 0 else {}
+            latent = _link(sampler.get("inputs", {}).get("latent_image"))
+            initial = graph.get(latent[0], {}) if latent and latent[1] == 0 else {}
+            size = initial.get("inputs", {})
+            if (sampler.get("class_type") != "KSampler"
+                    or initial.get("class_type") not in {"EmptyLatentImage",
+                                                          "EmptyFlux2LatentImage"}
+                    or type(size.get("width")) is not int or type(size.get("height")) is not int
+                    or type(inputs.get("scale_by")) not in {int, float}):
+                raise ValueError("drawing_upscale_invalid")
+            width = math.ceil(size["width"] * inputs["scale_by"])
+            height = math.ceil(size["height"] * inputs["scale_by"])
+            if max(width, height) > 4096 or width * height > 8_000_000:
+                raise ValueError("drawing_dimensions_invalid")
+        if (kind == "UltimateSDUpscale" and (draft.kind != "image_edit" or not bindings.image
+                or _link(inputs.get("image")) != (bindings.image.node_id, 0))):
+            raise ValueError("drawing_upscale_invalid")
+    return pure
 
 
 def validate_workflow(draft: PresetDraft, capabilities: WorkflowCapabilities) -> ValidatedWorkflow:
@@ -245,6 +341,7 @@ def validate_workflow(draft: PresetDraft, capabilities: WorkflowCapabilities) ->
                     or node["class_type"] == "EmptyFlux2LatentImage" and (width % 16 or height % 16)):
                 raise ValueError("drawing_dimensions_invalid")
 
+    pure_upscale = _check_upscale_graph(graph, draft, bindings)
     _check_qwen_edit(graph, draft, bindings)
     output = bindings.output.node_id
     if output_nodes != [output] or output not in graph:
@@ -256,13 +353,36 @@ def validate_workflow(draft: PresetDraft, capabilities: WorkflowCapabilities) ->
             or _link(graph[output]["inputs"][prefix_name]) is not None):
         raise ValueError("drawing_output_invalid")
     _check_dag(dependencies, output)
-    _binding(graph, capabilities, bindings.positive, "positive")
+    if bindings.positive:
+        _binding(graph, capabilities, bindings.positive, "positive")
+    elif (not pure_upscale or draft.kind != "image_edit" or bindings.negative
+          or bindings.positive_prefix or bindings.negative_prefix):
+        raise ValueError("drawing_upscale_invalid")
     if bindings.negative:
         _binding(graph, capabilities, bindings.negative, "negative")
         if bindings.negative == bindings.positive:
             raise ValueError("drawing_binding_invalid")
     elif bindings.negative_prefix:
         raise ValueError("drawing_negative_unsupported")
+    secondary = (bindings.secondary_positive, bindings.secondary_negative, bindings.secondary_seed)
+    has_qwen = any(node["class_type"] == "TextEncodeQwenImage21" for node in graph.values())
+    if any(secondary) and (not bindings.secondary_positive or not bindings.secondary_negative
+                           or not has_qwen):
+        raise ValueError("drawing_qwen_edit_invalid")
+    if not bindings.secondary_positive and (bindings.secondary_positive_prefix
+                                            or bindings.secondary_negative_prefix):
+        raise ValueError("drawing_qwen_edit_invalid")
+    if bindings.secondary_positive:
+        _binding(graph, capabilities, bindings.secondary_positive, "positive")
+        _binding(graph, capabilities, bindings.secondary_negative, "negative")
+        text_bindings = {bindings.positive, bindings.negative,
+                         bindings.secondary_positive, bindings.secondary_negative}
+        if len(text_bindings) != 4:
+            raise ValueError("drawing_binding_invalid")
+    if bindings.secondary_seed:
+        _binding(graph, capabilities, bindings.secondary_seed, "seed")
+        if bindings.secondary_seed == bindings.seed:
+            raise ValueError("drawing_binding_invalid")
     if bindings.seed:
         _binding(graph, capabilities, bindings.seed, "seed")
     if (draft.kind == "image_edit") != bool(bindings.image):
@@ -270,7 +390,9 @@ def validate_workflow(draft: PresetDraft, capabilities: WorkflowCapabilities) ->
     if bindings.image:
         _binding(graph, capabilities, bindings.image, "image")
     output_prefix = PortBinding(node_id=output, input_name=prefix_name)
-    if output_prefix in (bindings.positive, bindings.negative, bindings.seed, bindings.image):
+    if output_prefix in (bindings.positive, bindings.negative, bindings.seed, bindings.image,
+                         bindings.secondary_positive, bindings.secondary_negative,
+                         bindings.secondary_seed):
         raise ValueError("drawing_binding_invalid")
     result = ValidatedWorkflow(draft.kind, source_graph, graph, bindings, _hash(source_graph), _hash(graph),
                                capabilities.adapter_version, tuple(manifest), output_prefix, "", draft.bindings)
@@ -287,41 +409,94 @@ def ensure_workflow_intact(workflow: ValidatedWorkflow) -> None:
         raise ValueError("drawing_snapshot_changed")
 
 
+def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "", *,
+                     mode: str | None = None) -> dict:
+    if (not isinstance(positive, str) or not isinstance(negative, str)
+            or not (positive.strip() or negative.strip()) or len(positive) + len(negative) > 2000):
+        raise ValueError("drawing_prompt_invalid")
+    promptless = bindings.positive is None
+    if promptless and negative.strip():
+        raise ValueError("drawing_upscale_prompt_unsupported")
+    if negative.strip() and not bindings.negative:
+        raise ValueError("drawing_negative_unsupported")
+    if mode not in {None, "green", "r18"}:
+        raise ValueError("drawing_mode_invalid")
+    stages = split_stage_prompt(positive, stored=True)
+    if stages and not bindings.secondary_positive:
+        raise ValueError("drawing_stage_unsupported")
+    primary = stages[0] if stages else positive
+    secondary = stages[1] if stages else positive
+    if mode == "green" and not promptless:
+        if not bindings.negative:
+            raise ValueError("drawing_negative_unsupported")
+        primary = "\n".join(value for value in (primary, "sfw") if value.strip())
+        secondary = "\n".join(value for value in (secondary, "sfw") if value.strip())
+        negative = "\n".join(value for value in (negative, "nsfw") if value.strip())
+    if promptless:
+        return {"engine": "comfy", "stages": []}
+    formatted = [{
+        "positive": "\n".join(
+            value for value in (bindings.positive_prefix, primary) if value.strip()),
+        "negative": (
+            "\n".join(value for value in (bindings.negative_prefix, negative) if value.strip())
+            if bindings.negative else None),
+    }]
+    if bindings.secondary_positive:
+        formatted.append({
+            "positive": "\n".join(
+                value for value in (bindings.secondary_positive_prefix, secondary)
+                if value.strip()),
+            "negative": (
+                "\n".join(value for value in (bindings.secondary_negative_prefix, negative)
+                          if value.strip())
+                if bindings.secondary_negative else None),
+        })
+    return {"engine": "comfy", "stages": formatted}
+
+
 def instantiate_workflow(workflow: ValidatedWorkflow, positive: str, negative: str = "", *,
                          image_data: str | None, seed: int, prompt_id: UUID,
                          mode: str | None = None) -> ExecutionGraph:
     ensure_workflow_intact(workflow)
-    if (not isinstance(positive, str) or not isinstance(negative, str)
-            or not (positive.strip() or negative.strip()) or len(positive) + len(negative) > 2000):
-        raise ValueError("drawing_prompt_invalid")
-    if negative.strip() and not workflow.bindings.negative:
-        raise ValueError("drawing_negative_unsupported")
-    if mode not in {None, "green", "r18"}:
-        raise ValueError("drawing_mode_invalid")
-    if mode == "green":
-        if not workflow.bindings.negative:
-            raise ValueError("drawing_negative_unsupported")
-        positive = "\n".join(value for value in (positive, "sfw") if value.strip())
-        negative = "\n".join(value for value in (negative, "nsfw") if value.strip())
+    prompts = workflow_prompts(workflow.bindings, positive, negative, mode=mode)
     if type(seed) is not int or not 0 <= seed < 2 ** 63 or not isinstance(prompt_id, UUID):
         raise ValueError("drawing_request_invalid")
     if workflow.kind == "image_edit" and not image_data:
         raise ValueError("drawing_image_required")
     if workflow.kind == "txt2img" and image_data is not None:
         raise ValueError("drawing_image_unexpected")
-    if image_data is not None:
-        validate_image_data(image_data)
+    size = validate_image_data(image_data) if image_data is not None else None
+    if size:
+        for node in workflow.graph.values():
+            inputs = node["inputs"]
+            if node["class_type"] == "ImageScaleBy":
+                factor = 4 * inputs["scale_by"]
+            elif node["class_type"] == "UltimateSDUpscale":
+                factor = inputs["upscale_by"]
+            else:
+                continue
+            width, height = math.ceil(size[0] * factor), math.ceil(size[1] * factor)
+            if max(width, height) > 4096 or width * height > 8_000_000:
+                raise ValueError("drawing_dimensions_invalid")
 
     graph = deepcopy(workflow.graph)
     binding = workflow.bindings.positive
-    graph[binding.node_id]["inputs"][binding.input_name] = "\n".join(
-        value for value in (workflow.bindings.positive_prefix, positive) if value.strip())
+    if binding:
+        graph[binding.node_id]["inputs"][binding.input_name] = prompts["stages"][0]["positive"]
     if workflow.bindings.negative:
         binding = workflow.bindings.negative
-        graph[binding.node_id]["inputs"][binding.input_name] = "\n".join(
-            value for value in (workflow.bindings.negative_prefix, negative) if value.strip())
+        graph[binding.node_id]["inputs"][binding.input_name] = prompts["stages"][0]["negative"]
     if workflow.bindings.seed:
         graph[workflow.bindings.seed.node_id]["inputs"][workflow.bindings.seed.input_name] = seed
+    if workflow.bindings.secondary_positive:
+        binding = workflow.bindings.secondary_positive
+        graph[binding.node_id]["inputs"][binding.input_name] = prompts["stages"][1]["positive"]
+    if workflow.bindings.secondary_negative:
+        binding = workflow.bindings.secondary_negative
+        graph[binding.node_id]["inputs"][binding.input_name] = prompts["stages"][1]["negative"]
+    if workflow.bindings.secondary_seed:
+        binding = workflow.bindings.secondary_seed
+        graph[binding.node_id]["inputs"][binding.input_name] = seed
     if workflow.bindings.image:
         graph[workflow.bindings.image.node_id]["inputs"][workflow.bindings.image.input_name] = image_data
     graph[workflow.output_prefix.node_id]["inputs"][workflow.output_prefix.input_name] = (

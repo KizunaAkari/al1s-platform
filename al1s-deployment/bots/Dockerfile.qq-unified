@@ -1,6 +1,8 @@
 # The base is the verified current QQ release, including the unchanged isolated
 # quant and Freqtrade environments. Build tooling verifies its immutable ID.
 ARG QQ_BASE=al1s-plachta:qq-unified-reproducible-root-20261102
+FROM scratch AS image-search-browser-archive
+ADD --checksum=sha256:f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-headless-shell-linux64.zip /chrome.zip
 FROM ${QQ_BASE} AS complete
 USER root
 
@@ -12,6 +14,10 @@ RUN rm -rf /opt/al1s-astrbot-src /opt/al1s-astrbot-venv /opt/al1s-astrbot-plugin
            /opt/al1s/al1s/bot_ai /tmp/requirements.astrbot.lock
 COPY --from=backend source-manifest.json /tmp/qq-source-manifest.json
 COPY --from=backend al1s/ /opt/al1s/al1s/
+RUN --mount=type=bind,from=image-search-browser-archive,source=/chrome.zip,target=/tmp/chrome.zip,readonly \
+    python -c "import pathlib,shutil,zipfile; p=pathlib.Path('/opt/al1s'); shutil.rmtree(p/'chromium',ignore_errors=True); zipfile.ZipFile('/tmp/chrome.zip').extractall(p); (p/'chrome-headless-shell-linux64').rename(p/'chromium'); (p/'chromium/chrome-headless-shell').chmod(0o755); (p/'chromium/chrome').symlink_to('chrome-headless-shell')" \
+ && command -v setpriv >/dev/null && ldd /opt/al1s/chromium/chrome > /tmp/chrome-ldd \
+ && ! grep -q 'not found' /tmp/chrome-ldd && rm /tmp/chrome-ldd
 COPY qq-headed-supervisord.conf /etc/al1s-qq-supervisord.conf
 
 RUN python -c "import json,hashlib,pathlib; root=pathlib.Path('/opt/al1s/al1s'); p=pathlib.Path('/opt/al1s/runtime-manifest.json'); m=json.loads(p.read_text()); source=hashlib.sha256(b''.join(f.read_bytes() for f in sorted(root.rglob('*.py')))).hexdigest(); assert source == json.loads(pathlib.Path('/tmp/qq-source-manifest.json').read_text())['source_sha256']; m.update(runtime_version='2.13.0',qq_comfy_drawing_v1=True,source_sha256=source,requirements_sha256=hashlib.sha256(pathlib.Path('/tmp/requirements.qq.lock').read_bytes()+pathlib.Path('/tmp/requirements.quant.lock').read_bytes()+pathlib.Path('/opt/al1s/requirements.freqtrade.lock').read_bytes()).hexdigest()); p.write_text(json.dumps(m))"

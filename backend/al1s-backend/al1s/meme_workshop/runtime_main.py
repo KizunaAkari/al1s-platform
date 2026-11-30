@@ -32,12 +32,14 @@ from al1s.quant.qq_dispatch import QuantQqDispatcher
 from al1s.secrets.security import FernetSecretCipher
 from al1s.adapters.postgres.bot_ai_repository import BotAiRepository
 from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+from al1s.adapters.postgres.bot_image_search_repository import BotImageSearchRepository
 from al1s.bot_drawing.configuration import DrawingConfiguration
 from al1s.bot_drawing.media import DrawingMediaStore
 from al1s.bot_drawing.prompt_model import DrawingPromptModel
 from al1s.bot_drawing.moderation import MODEL_REVISION, WDAuditor
 from al1s.bot_drawing.runner import DrawingTaskRunner
 from al1s.bot_drawing.service import DrawingService
+from al1s.bot_image_search.service import ImageSearchService
 from al1s.adapters.postgres.bot_ai_history import AiHistoryRepository
 from al1s.bot_ai.configuration import ConfigController
 from al1s.bot_ai.local_runtime import LocalAiRuntime
@@ -127,6 +129,7 @@ def run() -> None:
         freqtrade_repository = freqtrade_client = freqtrade_adapter = None
         ai_repository = ai_controller = ai_hub = None
         drawing_repository = drawing_configuration = drawing_media = drawing_service = drawing_runner = None
+        image_search_repository = None
         worker = (None if os.environ.get("AL1S_QQ_IDENTITY_BLOCKED") == "1"
                   else make_qq_worker(runtime.role, workshop, cipher))
         quant_token = os.environ.get("AL1S_QUANT_CONTROL_TOKEN", "")
@@ -181,6 +184,10 @@ def run() -> None:
                 drawing_service = DrawingService(drawing_repository, drawing_prompt,
                     drawing_media, drawing_sender, drawing_runner)
                 worker._drawing_adapter = drawing_service
+        if runtime.role == "qq":
+            image_search_repository = BotImageSearchRepository(sessions)
+            if worker is not None:
+                worker._image_search_adapter = ImageSearchService(image_search_repository)
         app = create_runtime_app(
             workshop,
             bots,
@@ -195,6 +202,7 @@ def run() -> None:
             drawing_repository=drawing_repository, drawing_configuration=drawing_configuration,
             drawing_media=drawing_media,
             drawing_service=drawing_service, drawing_runner=drawing_runner,
+            image_search_repository=image_search_repository,
         )
         uvicorn.run(
             app,

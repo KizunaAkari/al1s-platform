@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from al1s.components.bot_contracts import QQ_DOCKER_COMMAND_TIMEOUT_SECONDS, QQ_STOP_GRACE_SECONDS
 from al1s.components.host.bot_maintenance import BotMaintenanceGuard
 
 Alias = Literal["qq", "discord"]
@@ -43,8 +44,8 @@ class ControlError(Exception):
 
 
 class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, path: str):
-        super().__init__("localhost", timeout=25)
+    def __init__(self, path: str, timeout: int = 25):
+        super().__init__("localhost", timeout=timeout)
         self.path = path
 
     def connect(self) -> None:
@@ -52,7 +53,7 @@ class UnixConnection(http.client.HTTPConnection):
         if family is None:
             raise OSError("unix_socket_unavailable")
         self.sock = socket.socket(family, socket.SOCK_STREAM)
-        self.sock.settimeout(25)
+        self.sock.settimeout(self.timeout)
         self.sock.connect(self.path)
 
 
@@ -77,8 +78,10 @@ class DockerControl:
         self.locks = {alias: Lock() for alias in targets}
         self.maintenance = maintenance
 
-    def _request(self, method: str, target: str, suffix: str) -> dict[str, object]:
-        connection = UnixConnection(self.socket_path)
+    def _request(
+        self, method: str, target: str, suffix: str, *, timeout: int = 25
+    ) -> dict[str, object]:
+        connection = UnixConnection(self.socket_path, timeout=timeout)
         try:
             connection.request(method, f"/v{self.version}/containers/{target}/{suffix}")
             response = connection.getresponse()
@@ -145,9 +148,14 @@ class DockerControl:
                 return before
             if command.action == "stop" and not before.running:
                 return before
-            suffix = command.action + ("?t=10" if command.action != "start" else "")
+            grace = QQ_STOP_GRACE_SECONDS if alias == "qq" else 10
+            suffix = command.action + (f"?t={grace}" if command.action != "start" else "")
+            timeout = (
+                QQ_DOCKER_COMMAND_TIMEOUT_SECONDS
+                if alias == "qq" and command.action != "start" else 25
+            )
             # Resolve name once, then mutate the immutable instance, never a replacement by name.
-            self._request("POST", before.instance_id, suffix)
+            self._request("POST", before.instance_id, suffix, timeout=timeout)
             after = self.state(alias)
             expected_running = command.action != "stop"
             if after.instance_id != before.instance_id or after.running != expected_running:

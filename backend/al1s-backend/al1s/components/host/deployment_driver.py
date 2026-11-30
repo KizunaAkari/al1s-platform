@@ -10,6 +10,7 @@ from al1s.components.contracts import ComponentOperation, ComponentRelease
 from al1s.components.host.backup import (
     backup_data,
     checksum,
+    migration_utility_image,
     private_json,
     schema_revision,
     validate_gzip_archive,
@@ -77,7 +78,7 @@ class DeploymentDriver:
             "component": release.component,
             "source": operation.expected_source,
             "native_version": current["version"],
-            "utility_image": self.deployment.inspect("backend")["Image"],
+            "utility_image": migration_utility_image(self.deployment),
             "writer": capture_writer(self.deployment) if release.component == "s3" else None,
         }
         private_json(directory / "snapshot.json", snapshot)

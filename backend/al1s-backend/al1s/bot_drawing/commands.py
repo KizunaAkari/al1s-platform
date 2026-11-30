@@ -71,10 +71,13 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
     online = (re.fullmatch(r"/gpt([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
               if words else None)
     tag = re.fullmatch(r"/tag", normalized, re.IGNORECASE)
-    p2p = re.fullmatch(r"/p2p(?:\s+(.*))?", body, re.IGNORECASE | re.DOTALL)
+    p2p = (re.fullmatch(r"/p2p([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
+           if words else None)
+    help_command = re.fullmatch(r"/help绘图", normalized, re.IGNORECASE)
+    queue_command = re.fullmatch(r"/work", normalized, re.IGNORECASE)
     if tag and kind == "group" and not mentioned:
         return None
-    if not (workflow or online or tag or p2p):
+    if not (workflow or online or tag or p2p or help_command or queue_command):
         return None
     source = CommandSource(message_id=str(message_id), scope_kind="qq_group" if kind == "group" else "qq_private",
                            target_id=target, sender_id=sender)
@@ -85,9 +88,11 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
         operation, prompt = "online_draw", words[1].strip() if len(words) > 1 else ""
     elif tag:
         operation, prompt = "tag", body
+    elif p2p:
+        operation, prompt = "p2p", words[1].strip() if len(words) > 1 else ""
     else:
-        operation, prompt = "p2p", (p2p.group(1) or "").strip()
-    matched = workflow or online
+        operation, prompt = ("help" if help_command else "queue"), ""
+    matched = workflow or online or p2p
     number = int(matched.group(1)) if matched and matched.group(1) else None
     command = DrawingCommand(source, own, operation, prompt, number, images[0] if images else None,
                              replies[0] if replies else None, timestamp, mentioned, False)
@@ -105,9 +110,11 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
         invalid("drawing_command_invalid")
     if operation == "online_draw" and number == 0:
         invalid("drawing_command_invalid")
+    if operation == "p2p" and number == 0:
+        invalid("drawing_command_invalid")
     if (tag or p2p) and images:
         invalid("drawing_image_source_invalid")
-    if operation == "workflow" and (images or replies):
+    if operation in {"workflow", "help", "queue"} and (images or replies):
         invalid("drawing_command_invalid")
     if not body:
         return None

@@ -38,6 +38,9 @@ _POLICIES = {
         "clip": _field("CLIP"), "text": _field("STRING", bind="text")}),
     "EmptyLatentImage": ("nodes", ("LATENT",), {
         "width": _field("INT"), "height": _field("INT"), "batch_size": _field("INT")}),
+    "LatentUpscaleBy": ("nodes", ("LATENT",), {
+        "samples": _field("LATENT"), "upscale_method": _field("STRING"),
+        "scale_by": _field("FLOAT")}),
     "KSampler": ("nodes", ("LATENT",), {
         "model": _field("MODEL"), "seed": _field("INT", bind="seed"), "steps": _field("INT"),
         "cfg": _field("FLOAT"), "sampler_name": _field("STRING"), "scheduler": _field("STRING"),
@@ -57,10 +60,24 @@ _POLICIES = {
     "ImageScale": ("nodes", ("IMAGE",), {
         "image": _field("IMAGE"), "upscale_method": _field("STRING"),
         "width": _field("INT"), "height": _field("INT"), "crop": _field("STRING")}),
+    "ImageScaleBy": ("nodes", ("IMAGE",), {
+        "image": _field("IMAGE"), "upscale_method": _field("STRING"), "scale_by": _field("FLOAT")}),
     "UpscaleModelLoader": ("comfy_extras.nodes_upscale_model", ("UPSCALE_MODEL",), {
         "model_name": _field("STRING", asset="upscale_models")}),
     "ImageUpscaleWithModel": ("comfy_extras.nodes_upscale_model", ("IMAGE",), {
         "upscale_model": _field("UPSCALE_MODEL"), "image": _field("IMAGE")}),
+    "UltimateSDUpscale": ("custom_nodes.ComfyUI_UltimateSDUpscale", ("IMAGE",), {
+        "image": _field("IMAGE"), "model": _field("MODEL"), "positive": _field("CONDITIONING"),
+        "negative": _field("CONDITIONING"), "vae": _field("VAE"), "upscale_by": _field("FLOAT"),
+        "seed": _field("INT", bind="seed"), "steps": _field("INT"), "cfg": _field("FLOAT"),
+        "sampler_name": _field("STRING"), "scheduler": _field("STRING"), "denoise": _field("FLOAT"),
+        "upscale_model": _field("UPSCALE_MODEL"), "mode_type": _field("STRING"),
+        "tile_width": _field("INT"), "tile_height": _field("INT"), "mask_blur": _field("INT"),
+        "tile_padding": _field("INT"), "seam_fix_mode": _field("STRING"),
+        "seam_fix_denoise": _field("FLOAT"), "seam_fix_width": _field("INT"),
+        "seam_fix_mask_blur": _field("INT"), "seam_fix_padding": _field("INT"),
+        "force_uniform_tiles": _field("BOOLEAN"), "tiled_decode": _field("BOOLEAN"),
+        "batch_size": _field("INT")}),
     "SaveImage": ("nodes", ("IMAGE",), {
         "images": _field("IMAGE"), "filename_prefix": _field("STRING")}),
 }
@@ -75,6 +92,9 @@ _V5 = "comfy-0.43-bb878b9-al1s-v5"
 _V6 = "comfy-0.43-bb878b9-al1s-v6"
 _V7 = "comfy-0.43-bb878b9-al1s-v7"
 _V8 = "comfy-0.43-bb878b9-al1s-v8"
+_V9 = "comfy-0.43-bb878b9-al1s-v9"
+_V9_NODES = frozenset({"LatentUpscaleBy", "ImageScaleBy", "UltimateSDUpscale"})
+_LEGACY_V8_NODES = frozenset(_POLICIES) - _V9_NODES
 _LEGACY_V6_NODES = _LEGACY_V5_NODES | frozenset({
     "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly", "SkipLayerGuidanceDiTSimple",
     "TemporalScoreRescaling", "EmptyFlux2LatentImage",
@@ -85,9 +105,13 @@ def compatible_inspection(result: dict, expected_adapter: str, nodes: list[str])
     actual = result.get("adapter")
     if actual == expected_adapter:
         return result
-    if (actual in {_V6, _V7, _V8} and expected_adapter == _V5 and set(nodes) <= _LEGACY_V5_NODES
-            or actual in {_V7, _V8} and expected_adapter == _V6 and set(nodes) <= _LEGACY_V6_NODES
-            or actual == _V8 and expected_adapter == _V7 and set(nodes) <= set(_POLICIES)):
+    if ((actual in {_V6, _V7, _V8, _V9} and expected_adapter == _V5
+         and set(nodes) <= _LEGACY_V5_NODES)
+            or (actual in {_V7, _V8, _V9} and expected_adapter == _V6
+                and set(nodes) <= _LEGACY_V6_NODES)
+            or (actual in {_V8, _V9} and expected_adapter == _V7
+                and set(nodes) <= _LEGACY_V8_NODES)
+            or (actual == _V9 and expected_adapter == _V8 and set(nodes) <= _LEGACY_V8_NODES)):
         return {**result, "adapter": expected_adapter}
     raise ValueError("drawing_dependency_changed")
 
@@ -147,6 +171,8 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         raise ValueError("drawing_node_schema_invalid")
     result = {}
     for name in dict.fromkeys(class_types):
+        if name in _V9_NODES and adapter_version != _V9:
+            raise ValueError("drawing_node_unsupported")
         policy = _POLICIES.get(name)
         if policy is None:
             raise ValueError("drawing_node_unsupported")
@@ -158,7 +184,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         required = inputs.get("required") if isinstance(inputs, dict) else None
         actual_outputs = node.get("output")
         if name == "TextEncodeQwenImage21":
-            if adapter_version != _V7 or not isinstance(inputs, dict):
+            if adapter_version not in {_V7, _V8, _V9} or not isinstance(inputs, dict):
                 raise ValueError("drawing_node_unsupported")
             required = _qwen_single_image_inputs(inputs)
         if (not isinstance(required, dict) or set(required) != set(fields)
@@ -169,7 +195,8 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         if name in {"UNETLoader", "CLIPLoader"}:
             field = "weight_dtype" if name == "UNETLoader" else "type"
             allowed = (("default",) if name == "UNETLoader" else
-                       ("moss_image", "qwen_image") if adapter_version == _V7 else ("moss_image",))
+                       ("moss_image", "qwen_image") if adapter_version in {_V7, _V8, _V9}
+                       else ("moss_image",))
             if field_caps[field].choices is None or not set(allowed) <= set(field_caps[field].choices):
                 raise ValueError("drawing_node_schema_invalid")
             field_caps[field] = field_caps[field].model_copy(update={"choices": allowed})

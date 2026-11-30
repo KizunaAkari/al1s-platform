@@ -7,6 +7,10 @@ from al1s.components.contracts import ComponentInventoryEntry, Contract
 
 BotAlias = Literal["qq", "discord"]
 
+QQ_STOP_GRACE_SECONDS = 160
+QQ_DOCKER_COMMAND_TIMEOUT_SECONDS = QQ_STOP_GRACE_SECONDS + 10
+QQ_CONTROL_TIMEOUT_SECONDS = QQ_DOCKER_COMMAND_TIMEOUT_SECONDS + 2 * 25 + 10
+
 
 class QqCandidateDraft(Contract):
     native_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")

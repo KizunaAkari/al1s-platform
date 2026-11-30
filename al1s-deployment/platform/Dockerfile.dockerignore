@@ -4,6 +4,10 @@
 !backend/
 !backend/al1s-backend/
 !backend/al1s-backend/requirements.lock
+!backend/al1s-backend/Cargo.toml
+!backend/al1s-backend/Cargo.lock
+!backend/al1s-backend/crates/
+!backend/al1s-backend/crates/**
 !backend/al1s-backend/alembic.ini
 !backend/al1s-backend/al1s/
 !backend/al1s-backend/al1s/**
@@ -12,6 +16,8 @@
 !al1s-deployment/
 !al1s-deployment/platform/
 !al1s-deployment/platform/**
+!al1s-deployment/scripts/
+!al1s-deployment/scripts/rotate-platform-master-key.py
 **/node_modules
 **/dist
 **/.git

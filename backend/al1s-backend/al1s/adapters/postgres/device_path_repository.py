@@ -183,11 +183,13 @@ class DevicePathTransaction:
                     pending[device][0],
                     pending[device][1],
                     authority.require_ocr,
+                    pending[device][2] == authority.holder_terminal_id
+                    and pending[device][2] is not None,
                 )
             )
         return result
 
-    def _pending(self, ids: list[UUID]) -> dict[UUID, tuple[bool, bool]]:
+    def _pending(self, ids: list[UUID]) -> dict[UUID, tuple[bool, bool, UUID | None]]:
         predicates = [
             select(model.id).where(column == TargetDeviceRow.id, condition).exists()
             for model, column, condition in (
@@ -216,10 +218,19 @@ class DevicePathTransaction:
             )
             .exists()
         )
+        pending_editor_terminal = (
+            select(EditorSessionRow.terminal_id)
+            .where(
+                EditorSessionRow.device_id == TargetDeviceRow.id,
+                EditorSessionRow.status == "pending",
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
         return {
-            device: (bool(work), bool(editing))
-            for device, work, editing in self.session.execute(
-                select(TargetDeviceRow.id, or_(*predicates), editor).where(
+            device: (bool(work), bool(editing), pending_terminal)
+            for device, work, editing, pending_terminal in self.session.execute(
+                select(TargetDeviceRow.id, or_(*predicates), editor, pending_editor_terminal).where(
                     TargetDeviceRow.id.in_(ids)
                 )
             )

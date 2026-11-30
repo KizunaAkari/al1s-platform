@@ -12,7 +12,7 @@ ASSET_KINDS = {"checkpoints", "loras", "vae", "text_encoders", "diffusion_models
 _CORE_NODES = {"CheckpointLoaderSimple", "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly",
                "LoraLoader", "CLIPSetLastLayer", "CLIPTextEncode",
                "EmptyLatentImage", "KSampler", "VAEDecode", "VAEDecodeTiled", "VAEEncode",
-               "VAEEncodeTiled", "ImageScale", "SaveImage"}
+               "VAEEncodeTiled", "ImageScale", "ImageScaleBy", "LatentUpscaleBy", "SaveImage"}
 _EXTRA_NODES = {"UpscaleModelLoader": "comfy_extras/nodes_upscale_model.py",
                 "ImageUpscaleWithModel": "comfy_extras/nodes_upscale_model.py",
                 "EmptyFlux2LatentImage": "comfy_extras/nodes_flux.py",
@@ -28,6 +28,24 @@ _CUSTOM_NODES = {
         "b7b00977c6b8780f58b82bd1f4dc9675cf2a0e7516ac743023ff44cce1b1578f"),
     "ShowText|pysssss": ("custom_nodes/ComfyUI-Custom-Scripts/py/show_text.py",
         "6d1a3164c7a11458e8d1a8eb99cdbe26717b02e5425eb7260d599977f774c951"),
+    "UltimateSDUpscale": ("custom_nodes/ComfyUI_UltimateSDUpscale/usdu_nodes.py",
+        "24033f0ac7d28bd89a889cacdef17dfc325d82d5e5e5aa4210dd48afb4628571"),
+}
+_ULTIMATE_FILES = {
+    "__init__.py": "8b12e6c779d5b57e4b80fb72064301766d0769e95a7c2891cc37afc483b02d7c",
+    "crop_model_patch.py": "806c3a76b85b0f66765f41100eed2e0c1d93e6823ec956eedff2596d50e58451",
+    "gradio.py": "6b5adbb8026a0a087519d90fc49adefb81ef6d14cb1fc74e38ed39a36069e564",
+    "modules/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "modules/devices.py": "7bbda1601a7e9de664c710201df4f40fd8b77a8b9debcd367ab45953f75187db",
+    "modules/images.py": "a18c6735f8c501088a6ccdf5da0e4d090a414b645a07f06685190c20d75a54d5",
+    "modules/processing.py": "fb7e4a6a8eea080154b6e4386a029d74c3c15fc7b08b2452d863ea25397e5230",
+    "modules/scripts.py": "c8d64737ddd6bf42aa425711980c797b07875e9b58fd2fa3587bdbe7bfa0847c",
+    "modules/shared.py": "77a6bde95c5d4463eee419a179d61a1ad7b3b6c3d653fae42d0467b9c2811027",
+    "modules/upscaler.py": "97a47a04d94a17cc6e11b537cf60e09c31efb51c7301c761e26a0091f4590d85",
+    "repositories/__init__.py": "dcf79bc60f6d2a560597744e2c8c260b7e48eabdf8ff326238251fed2c5a3a33",
+    "repositories/ultimate_sd_upscale/scripts/ultimate-upscale.py": "0abbb3df467ec17d852534de74484dce6710de7a4010ab25f194d2b3a089eb09",
+    "usdu_patch.py": "957f216d844436252d80e6eb234f5a5314161c4105bf9686cb3a7908699c4792",
+    "usdu_utils.py": "496465418f2e7f6c30cd9195f127739c114a2133e46448dc533274cd4aae81ef",
 }
 
 
@@ -148,11 +166,21 @@ def inspect_dependencies(root, native_nodes, folder_paths, nodes, assets, *, cac
         else:
             raise ValueError("resource_node_unsupported")
         node = native_nodes.get(name)
-        source = inspect.getsourcefile(node) if node is not None else None
+        try:
+            source = inspect.getsourcefile(node) if node is not None else None
+        except TypeError:
+            method = node.__dict__.get("upscale") if inspect.isclass(node) else None
+            if (name != "UltimateSDUpscale" or getattr(node, "FUNCTION", None) != "upscale"
+                    or not inspect.isfunction(method)):
+                raise ValueError("resource_node_origin_invalid") from None
+            source = inspect.getsourcefile(method)
         if not source or Path(source).resolve() != (root / relative).resolve():
             raise ValueError("resource_node_origin_invalid")
         paths[relative] = checksum
         node_checksums[name] = checksum
+        if name == "UltimateSDUpscale":
+            paths.update({"custom_nodes/ComfyUI_UltimateSDUpscale/" + path: digest
+                          for path, digest in _ULTIMATE_FILES.items()})
         if name == "AILab_QwenVL_Advanced":
             paths.update({
                 "custom_nodes/ComfyUI-QwenVL/AILab_Utils.py": "ce82e87245b10172f4f8e9fb7040f44f0894d7be365658fa70297dfa8f9b330f",

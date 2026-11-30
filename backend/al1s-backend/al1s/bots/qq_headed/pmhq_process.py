@@ -27,21 +27,50 @@ def display_ready() -> bool:
                           stderr=subprocess.DEVNULL, timeout=3, check=False).returncode == 0
 
 
-def owned_qq(group: int) -> bool:
+def _qq_processes(group: int) -> dict[int, int]:
+    processes = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
             continue
         try:
-            if os.getpgid(int(entry.name)) != group:
+            pid = int(entry.name)
+            if os.getpgid(pid) != group or (entry / "comm").read_text().strip() != "qq":
                 continue
-            if (entry / "comm").read_text().strip() == "qq":
-                return True
-        except (OSError, ProcessLookupError):
+            fields = (entry / "stat").read_text().rpartition(") ")[2].split()
+            if fields[0] not in {"Z", "X"}:
+                processes[pid] = int(fields[1])
+        except (OSError, IndexError, ValueError):
             continue
-    return False
+    return processes
+
+
+def owned_qq(group: int) -> bool:
+    return bool(_qq_processes(group))
 
 
 def stop_group(group: int) -> None:
+    processes = _qq_processes(group)
+    for pid, parent in processes.items():
+        if parent not in processes:
+            try:
+                if os.getpgid(pid) == group:
+                    os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 8
+    while _qq_processes(group) and time.monotonic() < deadline:
+        time.sleep(.2)
+    processes = _qq_processes(group)
+    for pid in processes:
+        try:
+            if os.getpgid(pid) == group:
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if processes:
+        deadline = time.monotonic() + 1
+        while _qq_processes(group) and time.monotonic() < deadline:
+            time.sleep(.1)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(group, sig)

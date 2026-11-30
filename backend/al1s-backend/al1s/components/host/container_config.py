@@ -4,6 +4,22 @@ from typing import Any
 
 from al1s.execution.host_management import HostManagerConnection
 
+RUNTIME_ENV_FILES = (
+    ".env",
+    ".env.tls",
+    "packages/linux/platform-host-manager.env",
+    "platform.env",
+    "component-images.env",
+    ".env.consolidation",
+    ".env.component-host",
+)
+
+
+def select_runtime_manifest(settings: dict[str, Any]) -> None:
+    root = PurePosixPath(settings["deployment_root"])
+    settings["compose_files"] = [str(root / "compose/compose.runtime.yaml")]
+    settings["env_files"] = [str(root / filename) for filename in RUNTIME_ENV_FILES]
+
 
 def relocate_settings(
     source: dict[str, Any], engine_root: str, platform_url: str

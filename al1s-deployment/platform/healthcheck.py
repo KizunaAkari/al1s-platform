@@ -13,7 +13,7 @@ def main() -> None:
         if len(fields) >= 2:
             states[fields[0]] = fields[1]
     if set(states) != {
-        "api", "events", "scheduler", "media", "notifications", "terminal-monitor", "release-verifier",
+        "api", "communications", "scheduler", "maintenance",
     }:
         raise SystemExit(1)
     if any(state != "RUNNING" for state in states.values()):

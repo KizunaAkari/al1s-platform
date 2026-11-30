@@ -199,6 +199,7 @@ _DRAWING_ROUTES = (
     (re.compile(r"group-modes\Z"), {"GET"}, 0),
     (re.compile(r"group-modes/[1-9][0-9]{0,19}\Z"), {"PUT"}, 4096),
     (re.compile(r"presets\Z"), {"GET", "POST"}, 320 * 1024),
+    (re.compile(r"loras\Z"), {"GET"}, 0),
     (re.compile(r"online-presets\Z"), {"POST"}, 8192),
     (re.compile(rf"online-presets/{UUID_PART}\Z"), {"PUT"}, 8192),
     (re.compile(rf"presets/{UUID_PART}\Z"), {"GET", "PUT"}, 320 * 1024),
@@ -231,6 +232,24 @@ async def ai_settings_forward(service_id: UUID, request: Request) -> Response:
     if request.query_params:
         raise HTTPException(400, "invalid_ai_query")
     return await forward(request, f"/api/v1/bots/ai/settings/{service_id}", "qq", 65536)
+
+
+@router.api_route("/bots/ai/image-search/{service_id}/settings", methods=["GET", "PUT"], include_in_schema=False)
+async def image_search_settings_forward(service_id: UUID, request: Request) -> Response:
+    if request.query_params:
+        raise HTTPException(400, "invalid_image_search_query")
+    return await forward(request, f"/api/v1/bots/ai/image-search/{service_id}/settings", "qq", 32768)
+
+
+@router.post("/bots/ai/image-search/{service_id}/test/{engine}", include_in_schema=False)
+async def image_search_test_forward(
+    service_id: UUID, engine: Literal["lens", "saucenao", "tracemoe", "iqdb", "baidu", "bing", "yandex", "google"], request: Request
+) -> Response:
+    if request.query_params:
+        raise HTTPException(400, "invalid_image_search_query")
+    return await forward(request, f"/api/v1/bots/ai/image-search/{service_id}/test/{engine}",
+                         "qq", 8 * 1024 * 1024, timeout=180,
+                         size_error="测试图片不能超过 8 MiB。")
 
 
 @router.get("/bots/ai/status/{service_id}", include_in_schema=False)

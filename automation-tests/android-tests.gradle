@@ -1,0 +1,10 @@
+def initFile = gradle.startParameter.initScripts.find { it.name == 'android-tests.gradle' }
+def regressionSources = new File(initFile.parentFile, 'android')
+
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.pluginManager.withPlugin('com.android.application') {
+            project.android.sourceSets.getByName('test').java.setSrcDirs([regressionSources])
+        }
+    }
+}

@@ -48,6 +48,7 @@ class PromptSelectionWrite(BaseModel):
 class PresetWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=32)
+    number: int | None = Field(default=None, strict=True, ge=1, le=999_999_999)
     kind: Literal["txt2img", "image_edit"]
     graph: dict
     bindings: InputBindings
@@ -58,6 +59,7 @@ class PresetWrite(BaseModel):
 class OnlinePresetWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=32)
+    number: int | None = Field(default=None, strict=True, ge=1, le=999_999_999)
     model_id: Literal["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]
     base_url: str = Field(default="", max_length=1024)
     network_mode: Literal["direct", "proxy"] = "direct"
@@ -156,7 +158,8 @@ def _error(error: Exception) -> HTTPException:
         return HTTPException(409, "无限常驻已停用，请刷新页面使用空闲 60 秒自动释放。")
     if code in {"drawing_settings_conflict", "drawing_group_mode_conflict", "drawing_preset_conflict",
                 "drawing_dependency_changed", "drawing_send_retry_invalid", "drawing_prompt_conflict",
-                "drawing_prompt_name_duplicate", "drawing_task_busy", "idempotency_conflict"}:
+                "drawing_prompt_name_duplicate", "drawing_preset_number_duplicate",
+                "drawing_task_busy", "idempotency_conflict"}:
         return HTTPException(409, code)
     if code in {"drawing_resources_unavailable", "comfy_resource_unsupported"}:
         return HTTPException(503, "共享 ComfyUI 资源服务尚未就绪。")
@@ -294,6 +297,14 @@ async def presets(service_id: UUID, request: Request):
         raise _error(error) from error
 
 
+@router.get("/loras")
+async def loras(service_id: UUID, request: Request):
+    try:
+        return await request.app.state.drawing_configuration.loras(service_id)
+    except (ValueError, httpx.HTTPError, OSError, TimeoutError) as error:
+        raise _error(error) from error
+
+
 @router.get("/presets/{preset_id}")
 async def preset(service_id: UUID, preset_id: UUID, request: Request):
     try:
@@ -307,7 +318,9 @@ async def _save_preset(service_id, preset_id, request, if_match, operation):
     try:
         draft = PresetDraft(name=data.name, kind=data.kind, graph=data.graph, bindings=data.bindings)
         return await request.app.state.drawing_configuration.save_preset(service_id, draft, data.aliases,
-            enabled=data.enabled, preset_id=preset_id, expected_version=_version(if_match), operation_id=operation)
+            enabled=data.enabled, preset_id=preset_id, expected_version=_version(if_match),
+            operation_id=operation,
+            **({"number": data.number} if data.number is not None else {}))
     except (ValueError, httpx.HTTPError, OSError, TimeoutError) as error:
         raise _error(error) from error
 

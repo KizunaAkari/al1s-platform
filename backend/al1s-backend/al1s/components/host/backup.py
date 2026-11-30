@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import tarfile
 from pathlib import Path
 from uuid import uuid4
@@ -13,6 +14,20 @@ ARCHIVE_PROGRAM = (
     "import tarfile; t=tarfile.open('/backup/data.tar.gz','w:gz',compresslevel=1);"
     "t.add('/source',arcname='data');t.close()"
 )
+
+
+def migration_utility_image(deployment: ComposeDeployment) -> str:
+    """Resolve the migration service's local image without starting its job."""
+    service = deployment.config()["services"].get("migrate", {})
+    image = service.get("image")
+    if not isinstance(image, str) or not image or image.startswith("-"):
+        raise ValueError("component_migration_image_missing")
+    image_id = deployment.runner.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", image]
+    )
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("component_migration_image_invalid")
+    return image_id
 
 
 def private_json(path: Path, value: JsonObject) -> None:
