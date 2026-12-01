@@ -313,6 +313,21 @@ async def preset(service_id: UUID, preset_id: UUID, request: Request):
         raise _error(error) from error
 
 
+@router.delete("/presets/{preset_id}")
+async def delete_preset(service_id: UUID, preset_id: UUID, request: Request,
+    if_match: Annotated[str, Header(alias="If-Match", max_length=20)],
+    operation: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]):
+    try:
+        result = await run_in_threadpool(request.app.state.drawing_repository.delete_preset,
+            service_id, preset_id, expected_version=_version(if_match), operation_id=operation)
+        apply = getattr(request.app.state.drawing_configuration, "request_apply", None)
+        if apply is not None and result["settings_version"] != result["previous_settings_version"]:
+            apply(service_id)
+        return result
+    except ValueError as error:
+        raise _error(error) from error
+
+
 async def _save_preset(service_id, preset_id, request, if_match, operation):
     data = await _read(request, PresetWrite)
     try:

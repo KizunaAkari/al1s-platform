@@ -368,6 +368,7 @@ fn drawing(
         (["online-presets"], "POST") => (8 * KIB, 15),
         (["online-presets", id], "PUT") if legacy_id(id) => (8 * KIB, 15),
         (["presets", id], "GET") if legacy_id(id) => (0, 15),
+        (["presets", id], "DELETE") if legacy_id(id) => (0, 15),
         (["presets", id], "PUT") if legacy_id(id) => (320 * KIB, 15),
         (["presets", id, "check"], "POST") if legacy_id(id) => (9 * MIB, 120),
         (["presets", id, "preview"], "POST") if legacy_id(id) => (9 * MIB, 15),

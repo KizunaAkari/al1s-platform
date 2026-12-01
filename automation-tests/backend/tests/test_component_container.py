@@ -25,7 +25,7 @@ def registration(root):
     }
 
 
-@pytest.mark.parametrize("root", ["C:/Users/YY/deployment", "/opt/al1s/deployment"])
+@pytest.mark.parametrize("root", ["C:/Users/Example/deployment", "/opt/al1s/deployment"])
 def test_registration_preserves_engine_paths_identity_and_credentials(root):
     source = registration(root)
     before = copy.deepcopy(source)

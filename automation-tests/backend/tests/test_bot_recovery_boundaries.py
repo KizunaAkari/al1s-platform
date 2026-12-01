@@ -102,9 +102,9 @@ def test_official_node_default_change_preserves_only_verified_image_metadata(tmp
 @pytest.mark.parametrize(
     "source,expected",
     [
-        ("/run/desktop/mnt/host/c/Users/YY/AL1S/al1s-deployment/bots/llbot-data", True),
-        ("/run/desktop/mnt/host/c/Users/YY/AL1S/al1s-deployment/bots/other-data", False),
-        ("/run/desktop/mnt/host/c/Users/YY/AL1S/al1s-deployment/../other-data", False),
+        ("/run/desktop/mnt/host/c/Users/Example/AL1S/al1s-deployment/bots/llbot-data", True),
+        ("/run/desktop/mnt/host/c/Users/Example/AL1S/al1s-deployment/bots/other-data", False),
+        ("/run/desktop/mnt/host/c/Users/Example/AL1S/al1s-deployment/../other-data", False),
     ],
 )
 def test_desktop_bind_alias_is_accepted_only_for_the_same_registered_directory(
@@ -114,11 +114,11 @@ def test_desktop_bind_alias_is_accepted_only_for_the_same_registered_directory(
 
     driver, deployment, identity, payload, state, snapshot = fixture(tmp_path)
     deployment.settings.deployment_root = Path(
-        "/run/desktop/mnt/host/c/Users/YY/AL1S/al1s-deployment"
+        "/run/desktop/mnt/host/c/Users/Example/AL1S/al1s-deployment"
     )
     mount = {
         "Type": "bind",
-        "Source": r"C:\Users\YY\AL1S\al1s-deployment\bots\llbot-data",
+        "Source": r"C:\Users\Example\AL1S\al1s-deployment\bots\llbot-data",
         "Destination": "/app/llbot/data",
         "Mode": "rw",
         "RW": True,

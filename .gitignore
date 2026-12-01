@@ -86,6 +86,9 @@ keystore.properties
 *.sqlite-wal
 *.sqlite-shm
 
-# Local test workspaces and deployment selector journals/locks.
+# Local workspaces, host diagnostics and deployment selector journals/locks.
+/AL1S-next.code-workspace
+/al1s-deployment/scripts/diagnose-terminal-network.cjs
+/al1s-deployment/scripts/check-browser-video.cjs
 .pytest-tmp*/
 .selector-state/

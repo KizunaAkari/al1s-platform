@@ -42,7 +42,7 @@ use crate::retained_logs::{Level, LocalLog, RetainedWriter, run_receiver};
 use crate::scheduler;
 use crate::storage::{Storage, StorageError};
 
-const P0_SCHEMA_HEAD: &str = "20261117_0085";
+const P0_SCHEMA_HEAD: &str = "20261201_0086";
 // Leave ten seconds of the Compose grace period for runtime teardown.
 const STOP_BUDGET: Duration = Duration::from_secs(380);
 

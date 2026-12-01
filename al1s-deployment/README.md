@@ -137,10 +137,10 @@ sudo --preserve-env=AL1S_DEPLOY_ROOT,AL1S_DEPLOY_COMPOSE,AL1S_DEPLOY_ENV_FILE,AL
 
 ## Windows TUN 辅助与浏览器检查
 
-可选局域网发现辅助，在工作区根目录执行：
+可选局域网发现辅助，在工作区根目录执行，并将 `your-terminal.local` 替换为终端实际主机名：
 
 ```powershell
-./al1s-deployment/scripts/Install-TerminalLanDiscovery.ps1 -TerminalHostname RK3576-Tronlong.local -ContainerName al1s-platform-app
+./al1s-deployment/scripts/Install-TerminalLanDiscovery.ps1 -TerminalHostname your-terminal.local -ContainerName al1s-platform-app
 ```
 
 它在当前用户登录期间每分钟解析唯一 RFC1918 IPv4，只更新指定容器的专属 hosts 行；不改全局代理/hosts、HTTPS URL、CA 或令牌。失败移除专属映射；用户会话或 Docker 不可用时不保证刷新。容器改名/项目移动后重新安装，追加 -Uninstall 可卸载并移除映射。

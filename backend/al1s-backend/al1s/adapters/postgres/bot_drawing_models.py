@@ -105,8 +105,10 @@ class BotDrawingPresetRow(Base):
     __tablename__ = "bot_drawing_presets"
     __table_args__ = (
         UniqueConstraint("service_id", "id", name="uq_drawing_preset_owner"),
-        UniqueConstraint("service_id", "number", name="uq_drawing_preset_number"),
-        UniqueConstraint("service_id", "normalized_name", name="uq_drawing_preset_name"),
+        Index("uq_drawing_preset_number_active", "service_id", "number", unique=True,
+              postgresql_where=text("deleted_at IS NULL")),
+        Index("uq_drawing_preset_name_active", "service_id", "normalized_name", unique=True,
+              postgresql_where=text("deleted_at IS NULL")),
         CheckConstraint("(engine = 'comfy' AND kind IN ('txt2img','image_edit')) OR "
                         "(engine = 'openai' AND kind = 'both')", name="ck_drawing_preset_kind"),
         CheckConstraint("number > 0 AND current_revision > 0 AND row_version > 0", name="ck_drawing_preset_version"),
@@ -124,6 +126,7 @@ class BotDrawingPresetRow(Base):
     row_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class BotDrawingRevisionRow(Base):

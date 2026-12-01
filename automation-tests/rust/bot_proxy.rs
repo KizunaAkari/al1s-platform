@@ -85,6 +85,7 @@ fn compatibility_table_keeps_route_specific_limits_and_timeouts() {
             120,
         ),
         ("ai", format!("drawing/{ID}/tasks"), "GET", 0, 15),
+        ("ai", format!("drawing/{ID}/presets/{ID}"), "DELETE", 0, 15),
     ] {
         let selected = plan(scope, &endpoint, method);
         assert_eq!(
@@ -324,6 +325,60 @@ async fn admin_proxy_sends_one_scoped_attempt_without_browser_credentials() {
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn drawing_preset_delete_requires_admin_and_forwards_version_and_operation() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let (address, server) = spawn(Router::new().fallback(any(
+        move |request: Request| async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.method(), Method::DELETE);
+            assert_eq!(
+                request.uri().path(),
+                format!("/api/v1/bots/ai/drawing/{ID}/presets/{ID}")
+            );
+            assert_eq!(request.headers()[header::IF_MATCH], "3");
+            assert_eq!(request.headers()["idempotency-key"], "delete-fixture");
+            assert_eq!(request.headers()["x-al1s-meme-control"], TOKEN);
+            assert!(!request.headers().contains_key(header::COOKIE));
+            ([("x-al1s-meme-role", "qq")], Json(json!({"deleted": true})))
+        },
+    )))
+    .await;
+    let url = format!("http://{address}");
+    let app = app(BotProxy::new(&url, &url, TOKEN).unwrap(), fake_pool());
+    let route = format!("/api/v1/bots/ai/drawing/{ID}/presets/{ID}");
+    assert_eq!(
+        call(&app, Method::DELETE, &route, &[("x-al1s-csrf", "1")], "")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = login(&app).await;
+    assert_eq!(
+        call(&app, Method::DELETE, &route, &[("cookie", &cookie)], "")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("x-al1s-csrf", "1"),
+        ("if-match", "3"),
+        ("idempotency-key", "delete-fixture"),
+    ];
+    assert_eq!(
+        body(
+            call(&app, Method::DELETE, &route, &headers, "").await,
+            StatusCode::OK
+        )
+        .await["deleted"],
+        true
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
 

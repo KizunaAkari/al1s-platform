@@ -280,7 +280,9 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 .where(BotDrawingScopeRow.service_id == service_id)
                 .order_by(BotDrawingScopeRow.group_id).limit(100)).all()
             allowed = session.execute(select(BotDrawingGroupPresetRow.group_id, BotDrawingGroupPresetRow.preset_id)
-                .where(BotDrawingGroupPresetRow.service_id == service_id)
+                .join(BotDrawingPresetRow, and_(BotDrawingPresetRow.service_id == BotDrawingGroupPresetRow.service_id,
+                                                BotDrawingPresetRow.id == BotDrawingGroupPresetRow.preset_id))
+                .where(BotDrawingGroupPresetRow.service_id == service_id, BotDrawingPresetRow.deleted_at.is_(None))
                 .order_by(BotDrawingGroupPresetRow.group_id, BotDrawingGroupPresetRow.preset_id)).all()
             by_group = {}
             for group, preset in allowed:
@@ -306,7 +308,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                     BotDrawingRevisionRow.revision == BotDrawingPresetRow.current_revision))
                 .outerjoin(BotDrawingLoraRouteRow, and_(BotDrawingLoraRouteRow.preset_id == BotDrawingPresetRow.id,
                     BotDrawingLoraRouteRow.revision == BotDrawingPresetRow.current_revision))
-                .where(BotDrawingPresetRow.service_id == service_id))
+                .where(BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.deleted_at.is_(None)))
             if restricted and restricted.restrict_workflows:
                 allowed = select(BotDrawingGroupPresetRow.preset_id).where(
                     BotDrawingGroupPresetRow.service_id == service_id,
@@ -340,7 +342,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             row = session.execute(select(BotDrawingPresetRow, BotDrawingRevisionRow)
                 .join(BotDrawingRevisionRow, and_(BotDrawingRevisionRow.preset_id == BotDrawingPresetRow.id,
                     BotDrawingRevisionRow.revision == BotDrawingPresetRow.current_revision))
-                .where(BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.id == preset_id)).one_or_none()
+                .where(BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.id == preset_id,
+                       BotDrawingPresetRow.deleted_at.is_(None))).one_or_none()
             if row is None:
                 raise ValueError("drawing_preset_not_found")
             preset, revision = row
@@ -362,10 +365,42 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 "validation_state": revision.validation_state, "graph": revision.source_graph,
                 "bindings": revision.source_bindings, "aliases": dict(routes)}
 
+    def delete_preset(self, service_id: UUID, preset_id: UUID, *, expected_version: int, operation_id: str) -> dict:
+        key = self.mutation_key("drawing_preset_delete", service_id, operation_id)
+        digest = fingerprint({"preset_id": str(preset_id), "expected_version": expected_version})
+        with self.sessions.begin() as session:
+            self.lock(session)
+            replay = self.replay(session, key, digest)
+            if replay is not None:
+                return replay
+            self._service(session, service_id)
+            settings = session.get(BotDrawingSettingsRow, service_id, with_for_update=True)
+            preset = session.get(BotDrawingPresetRow, preset_id, with_for_update=True)
+            if (settings is None or preset is None or preset.service_id != service_id
+                    or preset.deleted_at is not None or preset.row_version != expected_version):
+                raise ValueError("drawing_preset_conflict")
+            previous_version = settings.row_version
+            defaults_changed = False
+            for field in ("default_text_preset_id", "default_edit_preset_id", "default_online_preset_id"):
+                if getattr(settings, field) == preset_id:
+                    setattr(settings, field, None)
+                    defaults_changed = True
+            if defaults_changed:
+                settings.row_version += 1
+            preset.deleted_at = datetime.now(UTC)
+            preset.row_version += 1
+            session.execute(delete(BotDrawingSelectionRow).where(
+                BotDrawingSelectionRow.service_id == service_id, BotDrawingSelectionRow.preset_id == preset_id))
+            result = {"deleted": True, "previous_settings_version": previous_version,
+                      "settings_version": settings.row_version}
+            self.add_mutation(session, key, digest, result, bot_service_id=service_id)
+            return result
+
     def get_workflow(self, service_id: UUID, preset_id: UUID, revision_number: int | None = None) -> ValidatedWorkflow:
         with self.sessions() as session:
             preset = session.get(BotDrawingPresetRow, preset_id)
-            if preset is None or preset.service_id != service_id:
+            if (preset is None or preset.service_id != service_id
+                    or preset.deleted_at is not None and revision_number is None):
                 raise ValueError("drawing_preset_not_found")
             number = preset.current_revision if revision_number is None else revision_number
             row = session.get(BotDrawingRevisionRow, (preset_id, number))
@@ -506,13 +541,14 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 raise ValueError("drawing_settings_conflict")
             ids = {value for value in (default_text_preset_id, default_edit_preset_id) if value is not None}
             presets = {item.id: item for item in session.scalars(select(BotDrawingPresetRow).where(
-                BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.id.in_(ids))).all()} if ids else {}
+                BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.id.in_(ids),
+                BotDrawingPresetRow.deleted_at.is_(None))).all()} if ids else {}
             for value, kind in ((default_text_preset_id, "txt2img"), (default_edit_preset_id, "image_edit")):
                 if value is not None and (value not in presets or presets[value].kind != kind):
                     raise ValueError("drawing_default_invalid")
             if default_online_preset_id is not _UNSET and default_online_preset_id is not None:
                 online = session.get(BotDrawingPresetRow, default_online_preset_id)
-                if online is None or online.service_id != service_id or online.engine != "openai":
+                if online is None or online.service_id != service_id or online.engine != "openai" or online.deleted_at:
                     raise ValueError("drawing_default_invalid")
             if row is None:
                 row = BotDrawingSettingsRow(service_id=service_id, row_version=1, applied_version=0,
@@ -636,7 +672,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
         if row is not None and (requested is None or requested == row.number):
             return row.number
         query = select(BotDrawingPresetRow.number).where(
-            BotDrawingPresetRow.service_id == service_id)
+            BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.deleted_at.is_(None))
         if row is not None:
             query = query.where(BotDrawingPresetRow.id != row.id)
         occupied = set(session.scalars(query).all())
@@ -692,7 +728,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 if expected_version != 0:
                     raise ValueError("drawing_preset_conflict")
                 count = session.scalar(select(func.count()).select_from(BotDrawingPresetRow)
-                                       .where(BotDrawingPresetRow.service_id == service_id))
+                                       .where(BotDrawingPresetRow.service_id == service_id,
+                                              BotDrawingPresetRow.deleted_at.is_(None)))
                 if count >= 20:
                     raise ValueError("drawing_preset_limit")
                 row = BotDrawingPresetRow(id=uuid4(), service_id=service_id,
@@ -701,7 +738,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                     kind=workflow.kind, enabled=enabled, current_revision=1, row_version=1)
                 session.add(row)
             else:
-                if row is None or row.service_id != service_id or row.row_version != expected_version:
+                if (row is None or row.service_id != service_id or row.deleted_at is not None
+                        or row.row_version != expected_version):
                     raise ValueError("drawing_preset_conflict")
                 if row.kind != workflow.kind:
                     raise ValueError("drawing_preset_kind_conflict")
@@ -788,6 +826,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 raise ValueError("drawing_settings_unavailable")
             duplicate = session.scalar(select(BotDrawingPresetRow.id).where(
                 BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.normalized_name == name.casefold(),
+                BotDrawingPresetRow.deleted_at.is_(None),
                 BotDrawingPresetRow.id != preset_id if preset_id is not None else True))
             if duplicate is not None:
                 raise ValueError("drawing_preset_name_duplicate")
@@ -796,7 +835,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 if expected_version != 0:
                     raise ValueError("drawing_preset_conflict")
                 count = session.scalar(select(func.count()).select_from(BotDrawingPresetRow)
-                                       .where(BotDrawingPresetRow.service_id == service_id)) or 0
+                                       .where(BotDrawingPresetRow.service_id == service_id,
+                                              BotDrawingPresetRow.deleted_at.is_(None))) or 0
                 if count >= 20:
                     raise ValueError("drawing_preset_limit")
                 row = BotDrawingPresetRow(id=uuid4(), service_id=service_id,
@@ -806,7 +846,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 session.add(row)
                 old = None
             else:
-                if (row is None or row.service_id != service_id or row.engine != "openai"
+                if (row is None or row.service_id != service_id or row.engine != "openai" or row.deleted_at is not None
                         or row.row_version != expected_version):
                     raise ValueError("drawing_preset_conflict")
                 old = session.get(BotDrawingRevisionRow, (row.id, row.current_revision))
@@ -930,6 +970,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             if allowed_preset_ids:
                 owned = set(session.scalars(select(BotDrawingPresetRow.id).where(
                     BotDrawingPresetRow.service_id == service_id,
+                    BotDrawingPresetRow.deleted_at.is_(None),
                     BotDrawingPresetRow.id.in_(allowed_preset_ids))).all())
                 if owned != set(allowed_preset_ids):
                     raise ValueError("drawing_group_presets_invalid")
@@ -942,8 +983,11 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 row.restrict_workflows = restrict_workflows
             session.flush()
             if allowed_preset_ids is not None:
+                active = select(BotDrawingPresetRow.id).where(
+                    BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.deleted_at.is_(None))
                 session.execute(delete(BotDrawingGroupPresetRow).where(
-                    BotDrawingGroupPresetRow.service_id == service_id, BotDrawingGroupPresetRow.group_id == group_id))
+                    BotDrawingGroupPresetRow.service_id == service_id, BotDrawingGroupPresetRow.group_id == group_id,
+                    BotDrawingGroupPresetRow.preset_id.in_(active)))
                 session.add_all([BotDrawingGroupPresetRow(service_id=service_id, group_id=group_id, preset_id=preset)
                                  for preset in allowed_preset_ids])
             self.add_mutation(session, key, digest, {"row_version": row.row_version}, bot_service_id=service_id)
@@ -970,6 +1014,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             & (BotDrawingRevisionRow.revision == BotDrawingPresetRow.current_revision)).where(
                 BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.number == number,
                 BotDrawingPresetRow.engine == "comfy", BotDrawingPresetRow.enabled.is_(True),
+                BotDrawingPresetRow.deleted_at.is_(None),
                 BotDrawingRevisionRow.validation_state == "ready"))
         if preset is None:
             raise ValueError("drawing_selection_unavailable")
@@ -1092,7 +1137,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             .outerjoin(BotDrawingGroupPresetRow, and_(BotDrawingGroupPresetRow.service_id == service_id,
                 BotDrawingGroupPresetRow.group_id == source.target_id,
                 BotDrawingGroupPresetRow.preset_id == BotDrawingPresetRow.id))
-            .where(BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.engine == "comfy")
+            .where(BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.engine == "comfy",
+                   BotDrawingPresetRow.deleted_at.is_(None))
             .order_by(BotDrawingPresetRow.number, BotDrawingLoraRouteRow.normalized_key).limit(2021)).all()
         if len(rows) > 2020:
             raise ValueError("drawing_catalog_invalid")
@@ -1668,7 +1714,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             if preset_id is None and preset_number is None:
                 preset_id = settings.default_online_preset_id
             query = select(BotDrawingPresetRow).where(BotDrawingPresetRow.service_id == service_id,
-                                                       BotDrawingPresetRow.engine == "openai")
+                                                       BotDrawingPresetRow.engine == "openai",
+                                                       BotDrawingPresetRow.deleted_at.is_(None))
             query = query.where(BotDrawingPresetRow.id == preset_id) if preset_id is not None else query.where(
                 BotDrawingPresetRow.number == preset_number)
             preset = session.scalar(query.with_for_update())
@@ -1834,7 +1881,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             self._service(session, service_id)
             settings = session.get(BotDrawingSettingsRow, service_id)
             preset = session.get(BotDrawingPresetRow, preset_id, with_for_update=True)
-            if (settings is None or preset is None or preset.service_id != service_id
+            if (settings is None or preset is None or preset.service_id != service_id or preset.deleted_at is not None
                     or preset.row_version != expected_version):
                 raise ValueError("drawing_preset_conflict")
             revision = session.get(BotDrawingRevisionRow, (preset_id, preset.current_revision))

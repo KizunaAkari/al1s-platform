@@ -31,7 +31,7 @@ def test_image_search_commands_migration_and_persistence():
     config.set_main_option("script_location", str(root / "migrations"))
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261117_0085"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261201_0086"
         assert connection.scalar(text("SELECT count(*) FROM bot_image_search_commands")) == 0
     command.downgrade(config, "20261116_0081")
     legacy_settings = Table("bot_image_search_settings", MetaData(), autoload_with=engine)
