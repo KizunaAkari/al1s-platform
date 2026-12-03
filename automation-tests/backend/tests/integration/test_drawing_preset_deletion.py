@@ -1,10 +1,14 @@
+import asyncio
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier
-from uuid import uuid4
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -39,7 +43,7 @@ def test_fresh_database_reaches_drawing_head(monkeypatch):
     engine, config = isolated_database(monkeypatch, "AL1S_DRAWING_FRESH_DATABASE_URL", "al1s_drawing_fresh_test")
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261201_0086"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261203_0089"
         assert connection.scalar(text("SELECT count(*) FROM bot_drawing_presets")) == 0
     engine.dispose()
 
@@ -84,7 +88,7 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
             revision=1, service_id=service, source_graph=graph, execution_template=graph,
             source_bindings=bindings.model_dump(mode="json"), bindings=bindings.model_dump(mode="json"),
             manifest=[], graph_hash=workflow.graph_hash, execution_template_hash=workflow.execution_template_hash,
-            snapshot_hash=workflow.snapshot_hash, adapter_version="fixture", validation_state="ready",
+            snapshot_hash=workflow.snapshot_hash, adapter_version="fixture", validation_state="needs_preview",
             dependency_manifest=dependencies, dependency_signature=dependency_signature))
         connection.execute(insert(tables["bot_drawing_settings"]).values(service_id=service, enabled=True,
             default_text_preset_id=local, row_version=1, applied_version=1, resource_applied_version=1))
@@ -93,6 +97,7 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
     sessions = sessionmaker(engine, expire_on_commit=False)
     cipher = FernetSecretCipher(f"isolated-drawing-test-{uuid4().hex}")
     repo = BotDrawingRepository(sessions, cipher=cipher)
+    assert repo.get_preset(service, local)["validation_state"] == "ready"
     with sessions.begin() as session:
         secret_id = uuid4()
         session.add(EncryptedSecretRow(id=secret_id, purpose="fixture", ciphertext=cipher.encrypt("fixture-token"),
@@ -102,6 +107,7 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
         session.flush()
         session.add(BotDrawingRevisionRow(preset_id=online, revision=1, service_id=service, manifest=[],
             snapshot_hash="a" * 64, adapter_version="fixture", validation_state="ready",
+            dependency_manifest=dependencies, dependency_signature=dependency_signature,
             online_model_id="gpt-image-2.6-flare", online_base_url="", online_network_mode="direct",
             online_size="auto", online_quality="auto", online_prompt_model=False, online_secret_id=secret_id))
         settings = session.get(BotDrawingSettingsRow, service)
@@ -120,6 +126,17 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
             preset_id=online, preset_revision=1, dependency_signature="fixture", endpoint_key=ONLINE_ENDPOINT,
             prompt_id=uuid4(), generation_status="queued", audit_mode="r18"))
 
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        isolated_sessions = sessionmaker(connection, join_transaction_mode="create_savepoint")
+        stage_test = connection.begin_nested()
+        verify_intermediate_media(isolated_sessions, cipher, service, peer, task_id)
+        stage_test.rollback()
+        route_test = connection.begin_nested()
+        verify_stage_prompt_routes(isolated_sessions, cipher, service, workflow, dependencies)
+        route_test.rollback()
+        verify_numbered_commands(isolated_sessions, cipher, service, local, online)
+        transaction.rollback()
     assert {item["id"] for item in repo.list_presets(service)} == {str(local), str(online)}
     with pytest.raises(ValueError, match="drawing_preset_conflict"):
         repo.delete_preset(peer, local, expected_version=1, operation_id="wrong-owner")
@@ -204,12 +221,233 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
     assert len(statements) == 5
     after_archives = OnlinePresetWrite(name="扩展预设", model_id="gpt-image-2.6-flare")
     assert repo.save_online_preset(service, after_archives, preset_id=None, expected_version=0,
-                                   operation_id="create-after-archives")["number"] == 3
+                                   operation_id="create-after-archives")["number"] == 1
     with engine.begin() as connection:
         connection.execute(text("ANALYZE bot_drawing_presets"))
         plan = "\n".join(connection.execute(text("EXPLAIN SELECT id FROM bot_drawing_presets "
-            "WHERE service_id = :service AND deleted_at IS NULL ORDER BY number"), {"service": service}).scalars())
+            "WHERE service_id = :service AND engine = 'openai' AND deleted_at IS NULL ORDER BY number"),
+            {"service": service}).scalars())
     assert "uq_drawing_preset_number_active" in plan
+    with pytest.raises(RuntimeError, match="drawing_engine_numbers_overlap"):
+        command.downgrade(config, "20261201_0086")
+    repo.delete_preset(service, replacement.id, expected_version=1, operation_id="clear-overlap")
     with pytest.raises(RuntimeError, match="drawing_deleted_presets_require_forward_recovery"):
         command.downgrade(config, "20261117_0085")
     engine.dispose()
+
+
+def verify_stage_prompt_routes(sessions, cipher, service, original, dependencies):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+    from al1s.adapters.postgres.bot_drawing_models import (
+        BotDrawingRevisionRow, BotDrawingSettingsRow,
+        BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow, BotDrawingGroupModeRow)
+    from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+    from al1s.adapters.postgres.notification_models import EncryptedSecretRow
+    from al1s.bot_drawing.contracts import StagePromptRoutes, PortBinding, DrawingCommand
+    from al1s.bot_drawing.service import DrawingService
+    from al1s.bot_drawing.runner import DrawingTaskRunner
+    from al1s.bot_drawing.workflow import workflow_prompts, _snapshot, _hash
+    from al1s.meme_workshop.contracts import CommandSource
+
+    repo = BotDrawingRepository(sessions, cipher=cipher)
+    port = PortBinding(node_id="1", input_name="text")
+    bindings = original.bindings.model_copy(update=dict(positive=port, negative=port, secondary_positive=port,
+        secondary_negative=port, secondary_positive_prefix="quality"))
+    workflow = replace(original, kind="image_edit", bindings=bindings, source_bindings=bindings)
+    workflow = replace(workflow, snapshot_hash=_hash(_snapshot(workflow), limit=3 * 256 * 1024))
+    ids = [uuid4(), uuid4()]
+    with sessions.begin() as session:
+        secret = session.scalar(select(EncryptedSecretRow.id).limit(1))
+        for i, ident in enumerate(ids):
+            session.add(BotDrawingPromptProfileRow(id=ident, service_id=service, name=str(i),
+                normalized_name=str(i), current_revision=1, row_version=1))
+        session.flush()
+        for i, ident in enumerate(ids):
+            session.add(BotDrawingPromptRevisionRow(service_id=service, profile_id=ident, revision=1,
+                adapter_kind="fixture", model_id=f"model{i}", secret_id=secret))
+        session.get(BotDrawingSettingsRow, service).active_prompt_profile_id = ids[0]
+        session.get(BotDrawingGroupModeRow, (service, "123")).restrict_workflows = False
+
+    def ready(preset):
+        checked = {**dependencies, "nodes": [{"name": name, "sha256": "b" * 64}
+                   for name in sorted({n["class_type"] for n in workflow.graph.values()})]}
+        assert repo.get_preset(service, preset.id)["validation_state"] == "unchecked"
+        assert repo.record_check(service, preset.id, preset.revision, preset.row_version, checked) == "ready"
+        with sessions.begin() as session:
+            rev = session.get(BotDrawingRevisionRow, (preset.id, preset.revision))
+            assert rev.measured_peak_bytes is None
+            session.get(BotDrawingSettingsRow, service).default_edit_preset_id = preset.id
+
+    preset = repo.save_preset(service, "chain", workflow, {}, enabled=True, preset_id=None,
+                              expected_version=0, operation_id="chain-direct", number=12)
+    ready(preset)
+    assert repo.get_preset(service, preset.id)["prompt_routes"] == {"edit": "direct", "refine": "direct"}
+    media = Mock()
+    media.staging = nullcontext
+    media.put.side_effect = lambda tid, kind, _body: (f"al1s-drawing/{tid}/{kind}.png", "a" * 64)
+    runtime = SimpleNamespace(wake=lambda: None)
+    bot = DrawingService(repo, None, media, None, runtime)
+    def send(msg, text, number):
+        source = CommandSource(scope_kind="qq_group", target_id="123", sender_id="456", message_id=msg)
+        cmd = DrawingCommand(source, "99", "p2p", text, number, None, "900", 1, True, False)
+        assert asyncio.run(bot._drawing(SimpleNamespace(service_id=service), None, cmd,
+                                        repo.get_settings(service), b"fixture"))
+        return bot._task_id(service, cmd)
+    def actual(tid):
+        task = repo.task_for_worker(tid)
+        return workflow_prompts(bindings, task["positive"], task["negative"], stage_prompts=task["stage_prompts"])["stages"]
+    tid = send("9001", "保留瞳色，不要改变动作", None)
+    assert actual(tid) == [{"positive": "保留瞳色，不要改变动作", "negative": ""},
+                           {"positive": "quality", "negative": ""}]
+    tid = send("9002", "保留瞳色【补全】blue scarf【负面】水印", 12)
+    assert actual(tid) == [{"positive": "保留瞳色", "negative": "水印"},
+                           {"positive": "quality\nblue scarf", "negative": "水印"}]
+    routes = StagePromptRoutes(edit="active", refine=ids[1])
+    preset = repo.save_preset(service, "chain", workflow, {}, enabled=True, preset_id=preset.id,
+                              expected_version=preset.row_version, operation_id="chain-models", prompt_routes=routes)
+    ready(preset)
+    assert repo.get_preset(service, preset.id)["prompt_routes"] == {"edit": "active", "refine": str(ids[1])}
+    async def preview(text, key):
+        return await bot.submit_preview(service, preset.id, positive=text, negative="水印", mode="r18",
+                                        image=b"fixture", expected_version=preset.row_version, operation_id=key)
+    tid = asyncio.run(preview("【编辑】保持眼睛【补全】蓝围巾", "preview-both"))
+    edit_only = send("9003", "【编辑】保持眼睛", 12)
+    initial = repo.task_for_worker(edit_only)
+    assert initial["prompt_status"] == "waiting" and initial["prompt_profile_id"] is None
+    with sessions.begin() as session:
+        session.get(BotDrawingSettingsRow, service).active_prompt_profile_id = ids[1]
+    calls = []
+    async def generate(_, profile, revision, text, intent, **kwargs):
+        calls.append((profile, revision, text, kwargs["refinement"]))
+        outputs = {"positive": text + "!", "negative": text + "-"}
+        return outputs["positive"], outputs["negative"], outputs
+    runner = SimpleNamespace(repository=repo, prompt_model=SimpleNamespace(expand_drawing=generate),
+                             _fail_unsubmitted=AsyncMock())
+    asyncio.run(DrawingTaskRunner._expand_prompt(runner, tid))
+    assert calls == [(ids[0], 1, "保持眼睛", False), (ids[1], 1, "蓝围巾", True)]
+    assert actual(tid) == [{"positive": "保持眼睛!", "negative": "水印\n保持眼睛-"},
+                           {"positive": "quality\n蓝围巾!", "negative": "水印\n蓝围巾-"}]
+    assert repo.get_task(service, tid)["stage_prompts"]["refine"]["model"] == "1 · model1"
+    asyncio.run(DrawingTaskRunner._expand_prompt(runner, edit_only))
+    runner._fail_unsubmitted.assert_not_awaited()
+    assert calls[2:] == [(ids[0], 1, "保持眼睛", False)]
+    assert actual(edit_only)[1] == {"positive": "quality", "negative": ""}
+    repo.finish_stage_prompt(tid, "edit", ids[0], 1, {"positive": "stale retry", "negative": ""})
+    assert actual(tid)[0]["positive"] == "保持眼睛!"
+    # A resumed worker has to finish only the stage still missing its result.
+    partial = asyncio.run(preview("保持眼睛【补全】蓝围巾", "preview-resume"))
+    repo.begin_prompt_expansion(partial)
+    repo.finish_stage_prompt(partial, "edit", ids[1], 1, {"positive": "已整理", "negative": ""})
+    calls.clear()
+    asyncio.run(DrawingTaskRunner._expand_prompt(runner, partial))
+    assert calls == [(ids[1], 1, "蓝围巾", True)]
+    assert actual(partial)[0]["positive"] == "已整理"
+    refine_only = asyncio.run(preview("【补全】蓝围巾", "preview-refine-only"))
+    assert repo.task_for_worker(refine_only)["edit_prompt_profile_id"] is None
+    calls.clear()
+    asyncio.run(DrawingTaskRunner._expand_prompt(runner, refine_only))
+    assert calls == [(ids[1], 1, "蓝围巾", True)]
+    assert actual(refine_only)[0]["positive"] == ""
+
+
+def verify_intermediate_media(sessions, cipher, service, peer, task_id):
+    from hashlib import sha256
+    from io import BytesIO
+    from tempfile import TemporaryDirectory
+    from PIL import Image
+    from al1s.adapters.postgres.bot_drawing_models import BotDrawingTaskRow, BotDrawingGroupModeRow
+    from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+    from al1s.bot_drawing.media import DrawingMediaStore
+    from al1s.bot_drawing.moderation import MODEL_REVISION, POLICY_VERSION
+    from al1s.bot_drawing.runner import DrawingTaskRunner
+
+    repo = BotDrawingRepository(sessions, cipher=cipher)
+    assert not repo.get_task(service, task_id)["capture_intermediate"]
+    with sessions.begin() as session:
+        row = session.get(BotDrawingTaskRow, task_id)
+        row.capture_intermediate, row.generation_status = True, "running"
+        session.get(BotDrawingGroupModeRow, (service, row.target_id)).mode = "green"
+        version = row.row_version
+    with TemporaryDirectory() as folder:
+        store = DrawingMediaStore(Path(folder))
+        outputs = {}
+        for kind, color in (("output", "red"), ("intermediate", "green")):
+            buf = BytesIO()
+            Image.new("RGB", (3, 5), color).save(buf, format="PNG")
+            body = buf.getvalue()
+            reservation = dict(size=len(body), checksum=sha256(body).hexdigest(), intermediate=kind == "intermediate")
+            version = repo.reserve_output(task_id, expected_version=version, **reservation)
+            assert repo.reserve_output(task_id, expected_version=version, **reservation) == version
+            outputs[kind] = store.put(task_id, kind, body)
+        final, stage = outputs["output"], outputs["intermediate"]
+        repo.transition(task_id, "running", "succeeded", expected_version=version,
+            output_reference=final[0], intermediate_reference=stage[0], intermediate_audit_status="block",
+            intermediate_audit_sha256=stage[1], intermediate_audit_model_revision=MODEL_REVISION,
+            intermediate_audit_policy_version=POLICY_VERSION)
+        with sessions.begin() as session:
+            row = session.get(BotDrawingTaskRow, task_id)
+            row.audit_status, row.audit_sha256 = "allow", final[1]
+            row.audit_model_revision, row.audit_policy_version = MODEL_REVISION, POLICY_VERSION
+        detail = repo.get_task(service, task_id)
+        assert detail["has_image"] and not detail["has_intermediate_image"]
+        assert repo.preview_media(service, task_id) == final
+        with pytest.raises(ValueError, match="drawing_media_unavailable"):
+            repo.preview_media(service, task_id, intermediate=True)
+        with pytest.raises(ValueError, match="drawing_task_not_found"):
+            repo.preview_media(peer, task_id, intermediate=True)
+        with sessions.begin() as session:
+            session.get(BotDrawingGroupModeRow, (service, "123")).mode = "r18"
+        assert repo.preview_media(service, task_id, intermediate=True) == stage
+        assert repo.media_usage(service)["media_used_bytes"] > 0
+        with sessions.begin() as session:
+            session.get(BotDrawingTaskRow, task_id).deletion_state = "deleting"
+        DrawingTaskRunner._delete_history_media(SimpleNamespace(repository=repo, media=store), task_id)
+        assert repo.media_usage(service)["media_used_bytes"] == 0
+        assert not any(Path(folder).rglob("*.png"))
+
+
+def verify_numbered_commands(sessions, cipher, service, local, online):
+    """Exercise QQ admission on disposable data without starting workers or sending messages."""
+    from al1s.adapters.postgres.bot_drawing_models import (
+        BotDrawingGroupModeRow, BotDrawingPresetRow, BotDrawingSettingsRow, BotDrawingTaskRow,
+    )
+    from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+    from al1s.api.bot_drawing import OnlinePresetWrite
+    from al1s.bot_drawing.service import DrawingService
+
+    repo = BotDrawingRepository(sessions, cipher=cipher)
+    with sessions.begin() as session:
+        session.get(BotDrawingPresetRow, online).number = 1
+        session.get(BotDrawingGroupModeRow, (service, "123")).restrict_workflows = False
+    write = OnlinePresetWrite(name="seven", number=7, model_id="gpt-image-2.6-flare",
+                              enabled=True, secret_input="isolated-fixture")
+    seven = UUID(repo.save_online_preset(service, write, preset_id=None, expected_version=0,
+                                        operation_id="online-seven")["id"])
+    with pytest.raises(ValueError, match="drawing_preset_number_duplicate"):
+        repo.save_online_preset(service, write.model_copy(update={"name": "duplicate"}),
+                                preset_id=None, expected_version=0, operation_id="duplicate")
+    bot = DrawingService(repo, None, None, None, SimpleNamespace(wake=lambda: None))
+    row = SimpleNamespace(service_id=service, event_url=None)
+    client = Mock()
+    client.post.return_value = {"user_id": 99}
+
+    def send(message_id, cmd, expected):
+        event = {"post_type": "message", "message_type": "group", "self_id": 99, "user_id": 456,
+                 "group_id": 123, "time": int(time.time()), "message_id": message_id,
+                 "message": [{"type": "text", "data": {"text": cmd + " blue sky"}}]}
+        assert asyncio.run(bot.accept(row, client, event))
+        with sessions.begin() as session:
+            task = session.execute(select(BotDrawingTaskRow).where(
+                BotDrawingTaskRow.source_message_id == str(message_id))).scalar_one()
+            assert task.preset_id == expected
+            task.generation_status = "succeeded"
+
+    for i, (cmd, expected) in enumerate([("/wf", local), ("/wf1", local),
+                                          ("/gpt", online), ("/gpt1", online)], start=10):
+        send(i, cmd, expected)
+    with sessions.begin() as session:
+        session.get(BotDrawingSettingsRow, service).default_online_preset_id = seven
+    for i, (cmd, expected) in enumerate([("/gpt", seven), ("/gpt7", seven),
+                                          ("/gpt1", online), ("/wf1", local)], start=20):
+        send(i, cmd, expected)

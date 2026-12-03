@@ -48,9 +48,28 @@ def check_files(root: Path, expected=CORE_HASHES):
         raise ValueError("resource_version_unsupported") from error
 
 
+def write_intermediate(root, prompt, body):
+    if str(UUID(prompt)) != prompt or not 0 < len(body) <= 8 * 1024 * 1024:
+        raise ValueError("resource_output_invalid")
+    directory = Path(root).resolve(strict=True)
+    for part in ("al1s-drawing", prompt):
+        directory = directory / part
+        if not stat.S_ISDIR(_not_link(directory).st_mode):
+            raise ValueError("resource_output_invalid")
+    path = directory / "intermediate.png"
+    with path.open("xb") as stream:
+        try:
+            stream.write(body)
+            stream.flush()
+        except OSError:
+            stream.close()
+            path.unlink(missing_ok=True)
+            raise
+
+
 def read_output(root: Path, prompt: str, filename: str, *, max_bytes: int) -> bytes:
     try:
-        if (str(UUID(prompt)) != prompt or not re.fullmatch(r"output_[0-9]{5,}_[.]png", filename)
+        if (str(UUID(prompt)) != prompt or not re.fullmatch(r"(?:output_[0-9]{5,}_|intermediate)[.]png", filename)
                 or type(max_bytes) is not int or not 0 < max_bytes <= 8 * 1024 * 1024):
             raise ValueError("resource_output_invalid")
         root = Path(root).resolve(strict=True)
@@ -81,7 +100,7 @@ def read_output(root: Path, prompt: str, filename: str, *, max_bytes: int) -> by
 
 def remove_output(root: Path, prompt: str, filename: str) -> None:
     try:
-        if str(UUID(prompt)) != prompt or not re.fullmatch(r"output_[0-9]{5,}_[.]png", filename):
+        if str(UUID(prompt)) != prompt or not re.fullmatch(r"(?:output_[0-9]{5,}_|intermediate)[.]png", filename):
             raise ValueError("resource_output_invalid")
         current = Path(root).resolve(strict=True)
         for part in ("al1s-drawing", prompt):

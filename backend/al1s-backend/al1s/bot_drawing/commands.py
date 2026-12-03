@@ -71,7 +71,7 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
     online = (re.fullmatch(r"/gpt([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
               if words else None)
     tag = re.fullmatch(r"/tag", normalized, re.IGNORECASE)
-    p2p = (re.fullmatch(r"/p2p([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
+    p2p = (re.fullmatch(r"/(?:pp|p2p)([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
            if words else None)
     help_command = re.fullmatch(r"/help绘图", normalized, re.IGNORECASE)
     queue_command = re.fullmatch(r"/work", normalized, re.IGNORECASE)
@@ -106,7 +106,7 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
         return None
     if len(prompt) > 2000:
         invalid("drawing_command_invalid")
-    if operation == "workflow_draw" and not number:
+    if operation == "workflow_draw" and number == 0:
         invalid("drawing_command_invalid")
     if operation == "online_draw" and number == 0:
         invalid("drawing_command_invalid")

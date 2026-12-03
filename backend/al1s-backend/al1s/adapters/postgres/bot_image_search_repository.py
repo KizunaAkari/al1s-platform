@@ -39,7 +39,7 @@ def normalize_commands(value: object) -> dict[str, list[str]]:
         normalized = [unicodedata.normalize("NFKC", word).strip().casefold() for word in words]
         if any(not re.fullmatch(r"/[^\s/\\\[\]\x00-\x1f]{1,31}", word) for word in normalized):
             raise ValueError("image_search_commands_invalid")
-        if any(re.fullmatch(r"/(?:wf|gpt)\d*|/(?:p2p|tag)", word) for word in normalized):
+        if any(re.fullmatch(r"/(?:wf|gpt)\d*|/(?:pp|p2p)[0-9]{0,9}|/tag", word) for word in normalized):
             raise ValueError("image_search_command_conflict")
         result[engine] = sorted(set(normalized))
     return result

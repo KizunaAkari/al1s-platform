@@ -1,15 +1,16 @@
 import unicodedata
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 
 from al1s.adapters.postgres.bot_drawing_models import (
-    BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow, BotDrawingSettingsRow, BotDrawingTaskRow,
+    BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow, BotDrawingRevisionRow, BotDrawingSettingsRow, BotDrawingTaskRow,
 )
 from al1s.adapters.postgres.meme_base import fingerprint
 from al1s.adapters.postgres.notification_models import EncryptedSecretRow
+from al1s.bot_ai.drawing_inference import split_stage_prompt
 from al1s.bot_ai.settings import ADAPTERS
 from al1s.meme_workshop.contracts import CommandSource
 
@@ -41,10 +42,60 @@ class DrawingPromptRepository:
                     "active_id": str(settings.active_prompt_profile_id) if settings.active_prompt_profile_id else None,
                     "selection_version": settings.prompt_selection_version}
 
+    @staticmethod
+    def check_stage_profiles(session, service_id, routes):
+        ids = {value for value in (routes.edit, routes.refine) if isinstance(value, UUID)}
+        if ids and ids != set(session.scalars(select(BotDrawingPromptProfileRow.id).where(
+                BotDrawingPromptProfileRow.service_id == service_id, BotDrawingPromptProfileRow.id.in_(ids),
+                BotDrawingPromptProfileRow.deleted_at.is_(None)))):
+            raise ValueError("drawing_prompt_model_unconfigured")
+
+    @staticmethod
+    def configure_stage_prompts(session, settings, revision, task, text, workflow_name):
+        edit, refine = split_stage_prompt(text, allow_partial=True) or (text.strip(), "")
+        routes = revision.prompt_routes()
+        selections = {}
+        for stage, value in (("edit", edit), ("refine", refine)):
+            route = routes[stage]
+            if value and route != "direct":
+                selections[stage] = settings.active_prompt_profile_id if route == "active" else UUID(route)
+        profiles = {}
+        if selections:
+            rows = session.execute(select(BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow)
+                .join(BotDrawingPromptRevisionRow, and_(
+                    BotDrawingPromptProfileRow.id == BotDrawingPromptRevisionRow.profile_id,
+                    BotDrawingPromptProfileRow.current_revision == BotDrawingPromptRevisionRow.revision))
+                .where(BotDrawingPromptProfileRow.service_id == task.service_id,
+                       BotDrawingPromptProfileRow.deleted_at.is_(None),
+                       BotDrawingPromptProfileRow.id.in_(set(selections.values())),
+                       BotDrawingPromptRevisionRow.secret_id.is_not(None))).all()
+            profiles = {profile.id: (profile, version) for profile, version in rows}
+            if profiles.keys() != set(selections.values()):
+                raise ValueError("drawing_prompt_model_unconfigured")
+        task.stage_prompts = {}
+        for stage, value in (("edit", edit), ("refine", refine)):
+            model = None
+            if stage in selections:
+                profile, version = profiles[selections[stage]]
+                if stage == "edit":
+                    task.edit_prompt_profile_id, task.edit_prompt_profile_revision = profile.id, version.revision
+                else:
+                    task.prompt_profile_id, task.prompt_profile_revision = profile.id, version.revision
+                model = f"{profile.name} · {version.model_id}"
+            task.stage_prompts[stage] = {"input": value, "model": model,
+                                         "positive": None if model else value, "negative": ""}
+        task.wish_text = text if selections else None
+        task.positive, task.prompt_workflow_name = text, workflow_name
+        task.intent_mode = "wish" if selections else "direct"
+        task.prompt_status = "waiting" if selections else "ready"
+
     def _prune_prompt_revisions(self, session, profile):
-        used = exists(select(BotDrawingTaskRow.id).where(
-            BotDrawingTaskRow.prompt_profile_id == BotDrawingPromptRevisionRow.profile_id,
-            BotDrawingTaskRow.prompt_profile_revision == BotDrawingPromptRevisionRow.revision))
+        revision = BotDrawingPromptRevisionRow
+        used = exists(select(BotDrawingTaskRow.id).where(or_(
+            and_(BotDrawingTaskRow.prompt_profile_id == revision.profile_id,
+                 BotDrawingTaskRow.prompt_profile_revision == revision.revision),
+            and_(BotDrawingTaskRow.edit_prompt_profile_id == revision.profile_id,
+                 BotDrawingTaskRow.edit_prompt_profile_revision == revision.revision))))
         query = select(BotDrawingPromptRevisionRow.revision, BotDrawingPromptRevisionRow.secret_id).where(
             BotDrawingPromptRevisionRow.profile_id == profile.id, ~used)
         if profile.deleted_at is None:
@@ -61,7 +112,11 @@ class DrawingPromptRepository:
                 PostgresSecretRepository(session).delete_many_if_unreferenced(secret_ids)
         if profile.deleted_at is not None and not session.scalar(select(exists(
                 select(BotDrawingPromptRevisionRow.profile_id).where(BotDrawingPromptRevisionRow.profile_id == profile.id)))):
-            session.delete(profile)
+            referenced = session.scalar(select(exists(select(BotDrawingRevisionRow.preset_id).where(or_(
+                BotDrawingRevisionRow.edit_prompt_profile_id == profile.id,
+                BotDrawingRevisionRow.refine_prompt_profile_id == profile.id)))))
+            if not referenced:
+                session.delete(profile)
 
     def save_prompt_model(self, service_id, data, *, profile_id, expected_version, operation_id):
         if self.cipher is None:
@@ -218,9 +273,21 @@ class DrawingPromptRepository:
                     (task.endpoint_key == "openai-images" and task.generation_status == "submitting"))
                     or task.cancel_requested):
                 raise ValueError("drawing_task_conflict")
-            source = CommandSource(message_id=task.source_message_id, scope_kind=task.scope_kind,
-                                   target_id=task.target_id, sender_id=task.sender_id)
-            self._allowed(session, task.service_id, source, require_applied=False)
+            if task.origin != "admin_preview":
+                source = CommandSource(message_id=task.source_message_id, scope_kind=task.scope_kind,
+                                       target_id=task.target_id, sender_id=task.sender_id)
+                self._allowed(session, task.service_id, source, require_applied=False)
+            if task.stage_prompts is not None:
+                if task.prompt_status not in {"waiting", "working"}:
+                    raise ValueError("drawing_task_conflict")
+                if task.prompt_status == "waiting":
+                    task.prompt_status, task.processing_stage = "working", "prompting"
+                    task.row_version += 1
+                return task.stage_prompts
+            if split_stage_prompt(task.positive or "", stored=True):
+                workflow = session.get(BotDrawingRevisionRow, (task.preset_id, task.preset_revision))
+                if not workflow or not (workflow.bindings or {}).get("secondary_positive"):
+                    raise ValueError("drawing_stage_unsupported")
             if task.prompt_status == "working" and task.prompt_profile_id is not None:
                 return task.prompt_profile_id, task.prompt_profile_revision
             if task.prompt_status != "waiting" or not task.wish_text:
@@ -237,6 +304,27 @@ class DrawingPromptRepository:
             task.prompt_status, task.processing_stage = "working", "prompting"
             task.row_version += 1
             return profile.id, revision.revision
+
+    def finish_stage_prompt(self, task_id, stage, profile_id, revision, result):
+        with self.sessions.begin() as session:
+            task = session.get(BotDrawingTaskRow, task_id, with_for_update=True)
+            if (task is None or task.cancel_requested or task.generation_status != "queued"
+                    or task.prompt_status not in {"working", "ready"} or not task.stage_prompts):
+                raise ValueError("drawing_task_conflict")
+            pinned = ((task.edit_prompt_profile_id, task.edit_prompt_profile_revision) if stage == "edit"
+                      else (task.prompt_profile_id, task.prompt_profile_revision))
+            if pinned != (profile_id, revision) or stage not in task.stage_prompts:
+                raise ValueError("drawing_task_conflict")
+            current = task.stage_prompts[stage]
+            if not current["model"]:
+                raise ValueError("drawing_task_conflict")
+            if current["positive"] is not None:
+                return
+            task.stage_prompts = {**task.stage_prompts, stage: {
+                **current, "positive": result["positive"], "negative": result["negative"]}}
+            if all(item["positive"] is not None for item in task.stage_prompts.values()):
+                task.prompt_status, task.processing_stage = "ready", "preparing_resources"
+            task.row_version += 1
 
     def finish_prompt_expansion(self, task_id, profile_id, revision, positive, negative,
                                 model_prompt_output=None):
@@ -257,6 +345,16 @@ class DrawingPromptRepository:
                     or task.prompt_status != "working" or task.prompt_profile_id != profile_id
                     or task.prompt_profile_revision != revision):
                 raise ValueError("drawing_task_conflict")
+            stages = split_stage_prompt(task.positive or "", stored=True)
+            if stages:
+                positive = f"【编辑】{stages[0]}\n【补全】{positive}"
+                if model_prompt_output is None or len(positive) + len(negative) > 2000:
+                    raise ValueError("drawing_wish_invalid")
+                try:
+                    split_stage_prompt(positive, stored=True)
+                except ValueError as error:
+                    raise ValueError("drawing_wish_invalid") from error
+                negative = task.negative or ""
             task.positive, task.negative = positive, negative
             task.model_prompt_output = model_prompt_output
             task.prompt_status = "ready"

@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from al1s.bot_drawing.contracts import InputBindings, PresetDraft
+from al1s.bot_drawing.contracts import InputBindings, PresetDraft, StagePromptRoutes
 from al1s.bot_ai.settings import ADAPTERS, AiProviderWrite
 
 router = APIRouter(prefix="/bots/ai/drawing/{service_id}")
@@ -52,6 +52,7 @@ class PresetWrite(BaseModel):
     kind: Literal["txt2img", "image_edit"]
     graph: dict
     bindings: InputBindings
+    prompt_routes: StagePromptRoutes | None = None
     aliases: dict[str, str] = Field(default_factory=dict, max_length=100)
     enabled: bool = False
 
@@ -335,6 +336,7 @@ async def _save_preset(service_id, preset_id, request, if_match, operation):
         return await request.app.state.drawing_configuration.save_preset(service_id, draft, data.aliases,
             enabled=data.enabled, preset_id=preset_id, expected_version=_version(if_match),
             operation_id=operation,
+            **({"prompt_routes": data.prompt_routes} if data.prompt_routes is not None else {}),
             **({"number": data.number} if data.number is not None else {}))
     except (ValueError, httpx.HTTPError, OSError, TimeoutError) as error:
         raise _error(error) from error
@@ -493,8 +495,18 @@ async def task(service_id: UUID, task_id: UUID, request: Request):
 
 @router.get("/tasks/{task_id}/image")
 async def task_image(service_id: UUID, task_id: UUID, request: Request):
+    return await _task_image(service_id, task_id, request, intermediate=False)
+
+
+@router.get("/tasks/{task_id}/intermediate-image")
+async def task_intermediate_image(service_id: UUID, task_id: UUID, request: Request):
+    return await _task_image(service_id, task_id, request, intermediate=True)
+
+
+async def _task_image(service_id: UUID, task_id: UUID, request: Request, *, intermediate: bool):
     try:
-        reference, checksum = await run_in_threadpool(request.app.state.drawing_repository.preview_media, service_id, task_id)
+        reference, checksum = await run_in_threadpool(request.app.state.drawing_repository.preview_media,
+                                                      service_id, task_id, intermediate=intermediate)
         body = await run_in_threadpool(request.app.state.drawing_media.read, reference, expected_sha256=checksum)
         media_type = "image/gif" if reference.endswith("/output.gif") else "image/png"
         return Response(body, media_type=media_type, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})

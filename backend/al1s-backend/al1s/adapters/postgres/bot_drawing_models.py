@@ -44,6 +44,8 @@ class BotDrawingSettingsRow(Base):
     active_prompt_profile_id: Mapped[UUID | None] = mapped_column()
     prompt_selection_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     next_workflow_number: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    next_online_number: Mapped[int] = mapped_column(Integer, CheckConstraint("next_online_number > 0",
+        name="ck_drawing_next_online_number"), nullable=False, server_default="1")
     media_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
     resource_secret_id: Mapped[UUID | None] = mapped_column(ForeignKey("encrypted_secrets.id", ondelete="RESTRICT"))
     row_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
@@ -105,7 +107,7 @@ class BotDrawingPresetRow(Base):
     __tablename__ = "bot_drawing_presets"
     __table_args__ = (
         UniqueConstraint("service_id", "id", name="uq_drawing_preset_owner"),
-        Index("uq_drawing_preset_number_active", "service_id", "number", unique=True,
+        Index("uq_drawing_preset_number_active", "service_id", "engine", "number", unique=True,
               postgresql_where=text("deleted_at IS NULL")),
         Index("uq_drawing_preset_name_active", "service_id", "normalized_name", unique=True,
               postgresql_where=text("deleted_at IS NULL")),
@@ -135,6 +137,11 @@ class BotDrawingRevisionRow(Base):
         ForeignKeyConstraint(["service_id", "preset_id"], ["bot_drawing_presets.service_id", "bot_drawing_presets.id"],
                              ondelete="RESTRICT", name="fk_drawing_revision_owner"),
         UniqueConstraint("service_id", "preset_id", "revision", name="uq_drawing_revision_owner"),
+        *[ForeignKeyConstraint(["service_id", stage + "_prompt_profile_id"],
+            ["bot_drawing_prompt_profiles.service_id", "bot_drawing_prompt_profiles.id"],
+            name="fk_drawing_revision_" + stage + "_profile") for stage in ("edit", "refine")],
+        *[Index("ix_drawing_revision_" + stage + "_profile", stage + "_prompt_profile_id",
+                postgresql_where=text(stage + "_prompt_profile_id IS NOT NULL")) for stage in ("edit", "refine")],
         CheckConstraint("revision > 0", name="ck_drawing_revision_number"),
         CheckConstraint("validation_state IN ('unchecked','missing','needs_preview','ready')",
                         name="ck_drawing_revision_validation"),
@@ -170,6 +177,15 @@ class BotDrawingRevisionRow(Base):
     validation_code: Mapped[str | None] = mapped_column(String(64))
     validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     measured_peak_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    edit_prompt_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    edit_prompt_profile_id: Mapped[UUID | None] = mapped_column()
+    refine_prompt_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    refine_prompt_profile_id: Mapped[UUID | None] = mapped_column()
+
+    def prompt_routes(self):
+        return {stage: str(getattr(self, stage + "_prompt_profile_id") or "active")
+                if getattr(self, stage + "_prompt_enabled") else "direct" for stage in ("edit", "refine")}
+
     online_model_id: Mapped[str | None] = mapped_column(String(200))
     online_base_url: Mapped[str | None] = mapped_column(String(1024))
     online_network_mode: Mapped[str | None] = mapped_column(String(8))
@@ -270,6 +286,15 @@ class BotDrawingTaskRow(Base):
         CheckConstraint("(NOT online_image_received OR online_request_sent) AND "
                         "(online_request_state IS NOT NULL OR (NOT online_request_sent AND NOT online_image_received))",
                         name="ck_drawing_task_online_facts"),
+        ForeignKeyConstraint(["service_id", "edit_prompt_profile_id", "edit_prompt_profile_revision"],
+            ["bot_drawing_prompt_profile_revisions.service_id", "bot_drawing_prompt_profile_revisions.profile_id",
+             "bot_drawing_prompt_profile_revisions.revision"], name="fk_drawing_task_edit_prompt_revision"),
+        Index("ix_drawing_task_refine_prompt", "prompt_profile_id", "prompt_profile_revision",
+              postgresql_where=text("prompt_profile_id IS NOT NULL")),
+        Index("ix_drawing_task_edit_prompt", "edit_prompt_profile_id", "edit_prompt_profile_revision",
+              postgresql_where=text("edit_prompt_profile_id IS NOT NULL")),
+        CheckConstraint("(edit_prompt_profile_id IS NULL) = (edit_prompt_profile_revision IS NULL)",
+                        name="ck_drawing_task_edit_prompt_revision"),
         CheckConstraint("(prompt_profile_id IS NULL) = (prompt_profile_revision IS NULL)",
                         name="ck_drawing_task_prompt_revision"),
         CheckConstraint("deletion_state IN ('visible','deleting','deleted')", name="ck_drawing_task_deletion"),
@@ -309,6 +334,9 @@ class BotDrawingTaskRow(Base):
     prompt_aliases: Mapped[list | None] = mapped_column(JSONB)
     prompt_profile_id: Mapped[UUID | None] = mapped_column()
     prompt_profile_revision: Mapped[int | None] = mapped_column(Integer)
+    edit_prompt_profile_id: Mapped[UUID | None] = mapped_column()
+    edit_prompt_profile_revision: Mapped[int | None] = mapped_column(Integer)
+    stage_prompts: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     prompt_status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ready")
     online_request_state: Mapped[str | None] = mapped_column(String(16))
     online_request_sent: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
@@ -354,6 +382,14 @@ class BotDrawingTaskRow(Base):
     output_reference: Mapped[str | None] = mapped_column(String(512))
     output_sha256: Mapped[str | None] = mapped_column(String(64))
     output_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    capture_intermediate: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    intermediate_reference: Mapped[str | None] = mapped_column(String(512))
+    intermediate_sha256: Mapped[str | None] = mapped_column(String(64))
+    intermediate_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    intermediate_audit_status: Mapped[str | None] = mapped_column(String(16))
+    intermediate_audit_sha256: Mapped[str | None] = mapped_column(String(64))
+    intermediate_audit_model_revision: Mapped[str | None] = mapped_column(String(64))
+    intermediate_audit_policy_version: Mapped[str | None] = mapped_column(String(64))
     reply_kind: Mapped[str | None] = mapped_column(String(16))
     tag_result: Mapped[str | None] = mapped_column(Text)
     error_code: Mapped[str | None] = mapped_column(String(64))

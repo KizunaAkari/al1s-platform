@@ -57,7 +57,7 @@ def _is_drawing_command(event: object) -> bool:
                    if isinstance(part, dict) and part.get("type") == "text"
                    and isinstance(part.get("data"), dict) and isinstance(part["data"].get("text"), str))
     body = unicodedata.normalize("NFKC", body).strip()
-    return bool(re.match(r"^/(?:wf[0-9]{0,9}|gpt[0-9]{0,9}|p2p[0-9]{0,9}|tag|help绘图|work)"
+    return bool(re.match(r"^/(?:(?:wf|gpt|pp|p2p)[0-9]{0,9}|tag|help绘图|work)"
                          r"(?:\s|$)", body, re.IGNORECASE))
 
 

@@ -410,7 +410,7 @@ def ensure_workflow_intact(workflow: ValidatedWorkflow) -> None:
 
 
 def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "", *,
-                     mode: str | None = None) -> dict:
+                     mode: str | None = None, refinement_negative: str = "", stage_prompts: dict | None = None) -> dict:
     if (not isinstance(positive, str) or not isinstance(negative, str)
             or not (positive.strip() or negative.strip()) or len(positive) + len(negative) > 2000):
         raise ValueError("drawing_prompt_invalid")
@@ -421,11 +421,20 @@ def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "",
         raise ValueError("drawing_negative_unsupported")
     if mode not in {None, "green", "r18"}:
         raise ValueError("drawing_mode_invalid")
-    stages = split_stage_prompt(positive, stored=True)
+    stages = None if stage_prompts is not None else split_stage_prompt(positive, stored=True)
     if stages and not bindings.secondary_positive:
         raise ValueError("drawing_stage_unsupported")
     primary = stages[0] if stages else positive
     secondary = stages[1] if stages else positive
+    edit_negative = ""
+    if stage_prompts is not None:
+        if not bindings.secondary_positive:
+            raise ValueError("drawing_stage_unsupported")
+        edit, refine = stage_prompts["edit"], stage_prompts["refine"]
+        primary, secondary = edit["positive"], refine["positive"]
+        if primary is None or secondary is None:
+            raise ValueError("drawing_prompt_invalid")
+        edit_negative, refinement_negative = edit["negative"], refine["negative"]
     if mode == "green" and not promptless:
         if not bindings.negative:
             raise ValueError("drawing_negative_unsupported")
@@ -438,16 +447,19 @@ def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "",
         "positive": "\n".join(
             value for value in (bindings.positive_prefix, primary) if value.strip()),
         "negative": (
-            "\n".join(value for value in (bindings.negative_prefix, negative) if value.strip())
+            "\n".join(value for value in (bindings.negative_prefix, negative, edit_negative) if value.strip())
             if bindings.negative else None),
     }]
     if bindings.secondary_positive:
+        secondary_negative = negative
+        if (stages or stage_prompts is not None) and refinement_negative and refinement_negative not in negative:
+            secondary_negative = "\n".join(value for value in (negative, refinement_negative) if value.strip())
         formatted.append({
             "positive": "\n".join(
                 value for value in (bindings.secondary_positive_prefix, secondary)
                 if value.strip()),
             "negative": (
-                "\n".join(value for value in (bindings.secondary_negative_prefix, negative)
+                "\n".join(value for value in (bindings.secondary_negative_prefix, secondary_negative)
                           if value.strip())
                 if bindings.secondary_negative else None),
         })
@@ -456,9 +468,10 @@ def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "",
 
 def instantiate_workflow(workflow: ValidatedWorkflow, positive: str, negative: str = "", *,
                          image_data: str | None, seed: int, prompt_id: UUID,
-                         mode: str | None = None) -> ExecutionGraph:
+                         mode: str | None = None, refinement_negative: str = "", stage_prompts: dict | None = None) -> ExecutionGraph:
     ensure_workflow_intact(workflow)
-    prompts = workflow_prompts(workflow.bindings, positive, negative, mode=mode)
+    prompts = workflow_prompts(workflow.bindings, positive, negative, mode=mode, refinement_negative=refinement_negative,
+                               stage_prompts=stage_prompts)
     if type(seed) is not int or not 0 <= seed < 2 ** 63 or not isinstance(prompt_id, UUID):
         raise ValueError("drawing_request_invalid")
     if workflow.kind == "image_edit" and not image_data:
@@ -522,7 +535,7 @@ _MANAGED_CLASSES = {
 }
 
 
-def managed_graph(graph: dict, prompt_id: UUID) -> ExecutionGraph:
+def managed_graph(graph: dict, prompt_id: UUID, *, intermediate_source=None) -> ExecutionGraph:
     from .capabilities import _POLICIES
 
     if not isinstance(graph, dict) or not isinstance(prompt_id, UUID) or not 1 <= len(graph) <= 100:
@@ -550,5 +563,11 @@ def managed_graph(graph: dict, prompt_id: UUID) -> ExecutionGraph:
             node["inputs"]["al1s_prompt_id"] = str(prompt_id)
     if len(outputs) != 1:
         raise ValueError("drawing_output_invalid")
+    if intermediate_source is not None:
+        link = _link(intermediate_source)
+        if (not link or link[1] != 0 or result.get(link[0], {}).get("class_type") != "VAEDecode"
+                or result[outputs[0]]["class_type"] != "AL1SSaveImage"):
+            raise ValueError("drawing_output_invalid")
+        result[outputs[0]]["inputs"]["intermediate_image"] = list(link)
     return ExecutionGraph(result, _hash(result, limit=MAX_GRAPH_BYTES + MAX_IMAGE_DATA),
                           OutputBinding(node_id=outputs[0]))

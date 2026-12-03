@@ -206,7 +206,7 @@ _DRAWING_ROUTES = (
     (re.compile(rf"presets/{UUID_PART}/(?:check|preview)\Z"), {"POST"}, 9 * 1024 * 1024),
     (re.compile(r"tasks\Z"), {"GET"}, 0),
     (re.compile(r"tasks/batch-delete\Z"), {"POST"}, 8192),
-    (re.compile(rf"tasks/{UUID_PART}(?:/image)?\Z"), {"GET"}, 0),
+    (re.compile(rf"tasks/{UUID_PART}(?:/(?:image|intermediate-image))?\Z"), {"GET"}, 0),
     (re.compile(rf"tasks/{UUID_PART}/(?:cancel|retry-send)\Z"), {"POST"}, 4096),
     (re.compile(r"resources\Z"), {"GET"}, 0),
     (re.compile(r"resources/(?:warmup|release)\Z"), {"POST"}, 4096),

@@ -13,6 +13,11 @@ class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
+class StagePromptRoutes(_Contract):
+    edit: Literal["direct", "active"] | UUID = "direct"
+    refine: Literal["direct", "active"] | UUID = "direct"
+
+
 class PortBinding(_Contract):
     node_id: str = Field(min_length=1, max_length=80)
     input_name: str = Field(min_length=1, max_length=80)

@@ -16,13 +16,14 @@ from al1s.adapters.postgres.bot_drawing_models import (
     BotDrawingScopeRow, BotDrawingSelectionRow, BotDrawingSettingsRow, BotDrawingTaskRow,
 )
 from al1s.adapters.postgres.bot_drawing_prompt import DrawingPromptRepository
+from al1s.bot_ai.drawing_inference import split_stage_prompt
 from al1s.adapters.postgres.bot_models import BotConfigVersionRow, BotServiceRow
 from al1s.adapters.postgres.meme_base import MemeRepositoryBase, fingerprint
 from al1s.adapters.postgres.meme_models import MemeMutationRow, MemeSettingsRow
 from al1s.adapters.postgres.meme_settings import QqConnection
 from al1s.adapters.postgres.notification_models import EncryptedSecretRow
 from al1s.bot_drawing.contracts import (
-    AssetDependency, InputBindings, PortBinding, PresetKind, PromptIntent, RouteDecision, ValidatedWorkflow,
+    AssetDependency, InputBindings, PortBinding, PresetKind, PromptIntent, RouteDecision, StagePromptRoutes, ValidatedWorkflow,
     WorkflowCatalog, WorkflowChoice,
 )
 from al1s.bot_drawing.routing import normalize_lora_key, select_workflow
@@ -166,7 +167,8 @@ _TRANSITIONS = {
     "reconciling": {"running", "succeeded", "failed", "cancelled", "cancelling"},
 }
 _TRANSITION_FIELDS = {"next_check_at", "finished_at", "error_code", "output_reference",
-                      "output_sha256", "output_bytes", "tag_result"}
+                      "output_sha256", "output_bytes", "tag_result", "intermediate_reference", "intermediate_audit_status",
+                      "intermediate_audit_sha256", "intermediate_audit_policy_version", "intermediate_audit_model_revision"}
 MAX_MEDIA_BYTES = 1024 ** 3
 _UNSET = object()
 ONLINE_ENDPOINT = "openai-images"
@@ -196,6 +198,13 @@ def _preview_visible(origin, reference, _expires, mode, audit, audit_hash, outpu
         return False
     return bool(mode == "r18" or (audit == "allow" and audit_hash == output_hash
                                  and model == MODEL_REVISION and policy in PREVIEW_ALLOW_POLICIES))
+
+
+def _visible_intermediate(task, mode):
+    return task.capture_intermediate and _preview_visible(
+        task.origin, task.intermediate_reference, task.media_expires_at, mode, task.intermediate_audit_status,
+        task.intermediate_audit_sha256, task.intermediate_sha256, task.intermediate_audit_model_revision,
+        task.intermediate_audit_policy_version)
 
 
 class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
@@ -303,7 +312,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 BotDrawingPresetRow.name, BotDrawingPresetRow.kind, BotDrawingPresetRow.engine, BotDrawingPresetRow.enabled,
                 BotDrawingPresetRow.current_revision, BotDrawingPresetRow.row_version,
                 BotDrawingRevisionRow.validation_state, BotDrawingLoraRouteRow.normalized_key,
-                BotDrawingRevisionRow.source_bindings["positive"].astext.is_(None).label("promptless"))
+                BotDrawingRevisionRow.source_bindings["positive"].astext.is_(None).label("promptless"),
+                BotDrawingRevisionRow.bindings["secondary_positive"].astext.is_not(None).label("two_stage"))
                 .join(BotDrawingRevisionRow, and_(BotDrawingRevisionRow.preset_id == BotDrawingPresetRow.id,
                     BotDrawingRevisionRow.revision == BotDrawingPresetRow.current_revision))
                 .outerjoin(BotDrawingLoraRouteRow, and_(BotDrawingLoraRouteRow.preset_id == BotDrawingPresetRow.id,
@@ -321,10 +331,12 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             result = {}
             for row in rows:
                 (identity, number, name, kind, engine, enabled, revision, version, validation,
-                 alias, promptless) = row
+                 alias, promptless, two_stage) = row
                 item = result.setdefault(identity, {"id": str(identity), "number": number, "name": name,
                     "kind": kind, "engine": engine, "enabled": enabled, "revision": revision, "row_version": version,
                     "validation_state": validation, "lora_keys": []})
+                if two_stage:
+                    item["two_stage"] = True
                 if engine == "comfy" and promptless:
                     item["promptless"] = True
                 if alias is not None:
@@ -363,7 +375,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             return {"id": str(preset.id), "number": preset.number, "name": preset.name, "kind": preset.kind, "engine": preset.engine,
                 "enabled": preset.enabled, "row_version": preset.row_version, "revision": preset.current_revision,
                 "validation_state": revision.validation_state, "graph": revision.source_graph,
-                "bindings": revision.source_bindings, "aliases": dict(routes)}
+                "bindings": revision.source_bindings, "aliases": dict(routes),
+                **({"prompt_routes": revision.prompt_routes()} if (revision.bindings or {}).get("secondary_positive") else {})}
 
     def delete_preset(self, service_id: UUID, preset_id: UUID, *, expected_version: int, operation_id: str) -> dict:
         key = self.mutation_key("drawing_preset_delete", service_id, operation_id)
@@ -435,7 +448,9 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
         digest = fingerprint({"preset_id": str(preset_id), "expected_version": expected_version})
         with self.sessions() as session:
             replay = self.replay(session, key, digest)
-            return replay["validation_state"] if replay is not None else None
+            if replay is None:
+                return None
+            return "ready" if replay["validation_state"] == "needs_preview" else replay["validation_state"]
 
     def record_check(self, service_id: UUID, preset_id: UUID, revision_number: int,
                      expected_version: int, dependencies: dict, *, operation_id: str | None = None) -> str:
@@ -466,7 +481,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             digest = fingerprint({"preset_id": str(preset_id), "expected_version": expected_version})
             replay = self.replay(session, key, digest) if key else None
             if replay is not None:
-                return replay["validation_state"]
+                return "ready" if replay["validation_state"] == "needs_preview" else replay["validation_state"]
             preset = session.get(BotDrawingPresetRow, preset_id, with_for_update=True)
             if (preset is None or preset.service_id != service_id or preset.row_version != expected_version
                     or preset.current_revision != revision_number):
@@ -483,9 +498,9 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                     or len(assets) != len(actual_assets)):
                 raise ValueError("drawing_dependency_mismatch")
             signature = _dependency_signature(dependencies)
-            if revision.dependency_signature != signature or revision.validation_state != "ready":
-                revision.validation_state = "needs_preview"
+            if revision.dependency_signature != signature:
                 revision.measured_peak_bytes = None
+            revision.validation_state = "ready"
             revision.dependency_manifest = dependencies
             revision.dependency_signature = signature
             revision.validation_code = None
@@ -665,14 +680,15 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 PostgresSecretRepository(session).delete_if_unreferenced(old_id)
 
     @staticmethod
-    def _preset_number(session, service_id, settings, row, requested):
+    def _preset_number(session, service_id, settings, engine, row, requested):
         if requested is not None and (
                 type(requested) is not int or not 1 <= requested <= 999_999_999):
             raise ValueError("drawing_preset_invalid")
         if row is not None and (requested is None or requested == row.number):
             return row.number
         query = select(BotDrawingPresetRow.number).where(
-            BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.deleted_at.is_(None))
+            BotDrawingPresetRow.service_id == service_id, BotDrawingPresetRow.engine == engine,
+            BotDrawingPresetRow.deleted_at.is_(None))
         if row is not None:
             query = query.where(BotDrawingPresetRow.id != row.id)
         occupied = set(session.scalars(query).all())
@@ -680,23 +696,29 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             if requested in occupied:
                 raise ValueError("drawing_preset_number_duplicate")
             return requested
-        number = settings.next_workflow_number
+        number = settings.next_workflow_number if engine == "comfy" else settings.next_online_number
         while number in occupied and number <= 999_999_999:
             number += 1
         if number > 999_999_999:
             number = next(value for value in range(1, 22) if value not in occupied)
-        settings.next_workflow_number = number + 1 if number < 999_999_999 else 1
+        following = number + 1 if number < 999_999_999 else 1
+        if engine == "comfy":
+            settings.next_workflow_number = following
+        else:
+            settings.next_online_number = following
         return number
 
     def save_preset(self, service_id: UUID, name: str, workflow: ValidatedWorkflow,
                     aliases: dict[str, str], *, enabled: bool, preset_id: UUID | None,
                     expected_version: int, operation_id: str,
-                    number: int | None = None) -> DrawingPreset:
+                    number: int | None = None, prompt_routes: StagePromptRoutes | None = None) -> DrawingPreset:
         name = unicodedata.normalize("NFKC", name).strip()
         if (not name or len(name) > 32 or any(not char.isprintable() for char in name)
                 or type(enabled) is not bool or len(aliases) > 100):
             raise ValueError("drawing_preset_invalid")
         ensure_workflow_intact(workflow)
+        if prompt_routes and not workflow.bindings.secondary_positive:
+            raise ValueError("drawing_stage_unsupported")
         actual_loras = {item.name for item in workflow.manifest if item.kind == "loras"}
         normalized = {}
         for alias, actual in aliases.items():
@@ -708,6 +730,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
         request = {"name": name, "snapshot": workflow.snapshot_hash, "aliases": normalized,
             "enabled": enabled, "preset_id": str(preset_id) if preset_id else None,
             "expected_version": expected_version}
+        if prompt_routes is not None:
+            request["prompt_routes"] = prompt_routes.model_dump(mode="json")
         if number is not None:
             request["number"] = number
         digest = fingerprint(request)
@@ -733,7 +757,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 if count >= 20:
                     raise ValueError("drawing_preset_limit")
                 row = BotDrawingPresetRow(id=uuid4(), service_id=service_id,
-                    number=self._preset_number(session, service_id, settings, None, number),
+                    number=self._preset_number(session, service_id, settings, "comfy", None, number),
                     name=name, normalized_name=name.casefold(),
                     kind=workflow.kind, enabled=enabled, current_revision=1, row_version=1)
                 session.add(row)
@@ -743,7 +767,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                     raise ValueError("drawing_preset_conflict")
                 if row.kind != workflow.kind:
                     raise ValueError("drawing_preset_kind_conflict")
-                new_number = self._preset_number(session, service_id, settings, row, number)
+                new_number = self._preset_number(session, service_id, settings, "comfy", row, number)
                 if new_number != row.number and row.name == name and row.enabled == enabled:
                     old = session.get(BotDrawingRevisionRow, (row.id, row.current_revision))
                     routes = session.execute(select(BotDrawingLoraRouteRow.normalized_key,
@@ -752,7 +776,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                             BotDrawingLoraRouteRow.preset_id == row.id,
                             BotDrawingLoraRouteRow.revision == row.current_revision)).all()
                     if (old is not None and old.snapshot_hash == workflow.snapshot_hash
-                            and dict(routes) == normalized):
+                            and dict(routes) == normalized and (prompt_routes is None
+                                or old.prompt_routes() == prompt_routes.model_dump(mode="json"))):
                         row.number, row.row_version, row.updated_at = (
                             new_number, row.row_version + 1, datetime.now(UTC))
                         result = DrawingPreset(row.id, row.number, row.current_revision,
@@ -765,12 +790,20 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 row.current_revision, row.row_version = row.current_revision + 1, row.row_version + 1
                 row.updated_at = datetime.now(UTC)
             session.flush()
+            if prompt_routes is None and row.current_revision > 1 and workflow.bindings.secondary_positive:
+                previous = session.get(BotDrawingRevisionRow, (row.id, row.current_revision - 1))
+                prompt_routes = StagePromptRoutes.model_validate(previous.prompt_routes())
+            prompt_routes = prompt_routes or StagePromptRoutes()
+            self.check_stage_profiles(session, service_id, prompt_routes)
             revision = BotDrawingRevisionRow(preset_id=row.id, revision=row.current_revision,
                 service_id=service_id, source_graph=workflow.source_graph, execution_template=workflow.graph,
                 source_bindings=(workflow.source_bindings or workflow.bindings).model_dump(mode="json"),
                 bindings=workflow.bindings.model_dump(mode="json"), manifest=[asdict(item) for item in workflow.manifest],
                 graph_hash=workflow.graph_hash, execution_template_hash=workflow.execution_template_hash,
                 snapshot_hash=workflow.snapshot_hash,
+                edit_prompt_enabled=prompt_routes.edit != "direct", refine_prompt_enabled=prompt_routes.refine != "direct",
+                edit_prompt_profile_id=prompt_routes.edit if isinstance(prompt_routes.edit, UUID) else None,
+                refine_prompt_profile_id=prompt_routes.refine if isinstance(prompt_routes.refine, UUID) else None,
                 adapter_version=workflow.adapter_version, validation_state="unchecked")
             session.add(revision)
             session.flush()
@@ -840,7 +873,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 if count >= 20:
                     raise ValueError("drawing_preset_limit")
                 row = BotDrawingPresetRow(id=uuid4(), service_id=service_id,
-                    number=self._preset_number(session, service_id, settings, None, number),
+                    number=self._preset_number(session, service_id, settings, "openai", None, number),
                     name=name, normalized_name=name.casefold(), kind="both", engine="openai",
                     enabled=data.enabled, current_revision=1, row_version=1)
                 session.add(row)
@@ -852,7 +885,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 old = session.get(BotDrawingRevisionRow, (row.id, row.current_revision))
                 if old is None:
                     raise ValueError("drawing_preset_not_found")
-                new_number = self._preset_number(session, service_id, settings, row, number)
+                new_number = self._preset_number(session, service_id, settings, "openai", row, number)
                 size = old.online_size if "size" in omitted else data.size
                 quality = old.online_quality if "quality" in omitted else data.quality
                 if (new_number != row.number and row.name == name and row.enabled == data.enabled
@@ -1272,7 +1305,11 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 else:
                     input_source = "unknown"
             model_prompt, model_state, model_source = None, "unknown", "unknown"
-            if (task.prompt_profile_id is not None and task.prompt_status == "ready"
+            if task.stage_prompts is not None:
+                model_state = ("skipped" if not task.wish_text else
+                               {"ready": "ready", "failed": "failed"}.get(task.prompt_status, "pending"))
+                model_source = "recorded"
+            elif (task.prompt_profile_id is not None and task.prompt_status == "ready"
                     and task.positive is not None):
                 model_prompt = task.model_prompt_output or {
                     "positive": task.positive, "negative": task.negative or ""}
@@ -1300,7 +1337,9 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                         try:
                             submitted = workflow_prompts(
                                 InputBindings.model_validate(revision.bindings), task.positive,
-                                task.negative or "", mode=task.audit_mode)
+                                task.negative or "", mode=task.audit_mode,
+                                refinement_negative=(task.model_prompt_output or {}).get("negative", ""),
+                                stage_prompts=task.stage_prompts)
                         except (TypeError, ValueError):
                             submitted = None
                         if submitted is not None:
@@ -1324,9 +1363,13 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 "created_at": task.created_at.isoformat(),
                 "wish_text": task.wish_text, "positive": task.positive, "negative": task.negative,
                 "prompt_input": prompt_input, "prompt_input_source": input_source,
+                "stage_prompts": task.stage_prompts,
                 "model_prompt": model_prompt, "model_prompt_state": model_state,
                 "model_prompt_source": model_source,
                 "submitted_prompt": submitted, "submitted_prompt_source": submitted_source,
+                "capture_intermediate": task.capture_intermediate,
+                "has_intermediate_image": task.deletion_state == "visible" and task.generation_status == "succeeded"
+                    and _visible_intermediate(task, mode),
                 "has_image": task.deletion_state == "visible" and _preview_visible(task.origin, task.output_reference, task.media_expires_at,
                     mode, task.audit_status, task.audit_sha256, task.output_sha256,
                     task.audit_model_revision, task.audit_policy_version)}
@@ -1398,7 +1441,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             return session.scalar(select(BotDrawingTaskRow.id).where(
                 BotDrawingTaskRow.media_expires_at <= datetime.now(UTC), BotDrawingTaskRow.cleanup_status == "done",
                 (BotDrawingTaskRow.input_bytes.is_not(None) |
-                 (BotDrawingTaskRow.output_bytes.is_not(None) & BotDrawingTaskRow.output_reference.is_(None))))
+                 (BotDrawingTaskRow.output_bytes.is_not(None) & BotDrawingTaskRow.output_reference.is_(None)) |
+                 (BotDrawingTaskRow.intermediate_bytes.is_not(None) & BotDrawingTaskRow.intermediate_reference.is_(None))))
                 .order_by(BotDrawingTaskRow.media_expires_at, BotDrawingTaskRow.id).limit(1))
 
     def cleanup_orphan_media(self, media) -> int:
@@ -1413,7 +1457,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 return sum(media.delete_orphan(task_id) for task_id in candidates if task_id not in existing)
 
     def clear_media(self, task_id: UUID, kind: str, *, checksum: str, size: int) -> bool:
-        if kind not in {"input", "output"} or type(size) is not int or size < 1:
+        if kind not in {"input", "output", "intermediate"} or type(size) is not int or size < 1:
             raise ValueError("drawing_media_reference_invalid")
         with self.sessions.begin() as session:
             self.lock(session)
@@ -1475,7 +1519,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 .order_by(BotDrawingTaskRow.id).limit(1))
 
     def clear_deleted_media(self, task_id: UUID, kind: str, *, checksum: str, size: int) -> bool:
-        if kind not in {"input", "output"} or type(size) is not int or size < 1:
+        if kind not in {"input", "output", "intermediate"} or type(size) is not int or size < 1:
             raise ValueError("drawing_media_reference_invalid")
         with self.sessions.begin() as session:
             self.lock(session)
@@ -1503,22 +1547,25 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             if task is None or task.deletion_state == "deleted":
                 return False
             if (task.deletion_state != "deleting" or any(getattr(task, f"{kind}_{field}") is not None
-                    for kind in ("input", "output") for field in ("reference", "sha256", "bytes"))):
+                    for kind in ("input", "output", "intermediate") for field in ("reference", "sha256", "bytes"))):
                 raise ValueError("drawing_delete_pending")
-            profile = session.get(BotDrawingPromptProfileRow, task.prompt_profile_id) if task.prompt_profile_id else None
+            profile_ids = {p for p in (task.prompt_profile_id, task.edit_prompt_profile_id) if p is not None}
             task.wish_text = task.positive = task.negative = None
             task.prompt_input = task.model_prompt_output = task.submitted_prompt = None
             task.prompt_workflow_name = task.prompt_aliases = None
             task.requested_lora_keys = task.ignored_lora_keys = None
             task.prompt_profile_id = task.prompt_profile_revision = None
+            task.edit_prompt_profile_id = task.edit_prompt_profile_revision = task.stage_prompts = None
+            task.intermediate_audit_status = task.intermediate_audit_sha256 = None
+            task.intermediate_audit_model_revision = task.intermediate_audit_policy_version = None
             task.tag_result = task.reply_kind = None
             if task.send_status == "ready" and not task.result_transport_started:
                 task.send_status = "none"
             task.deletion_state, task.processing_stage, task.deleted_at = "deleted", "deleted", datetime.now(UTC)
             task.row_version += 1
             session.flush()
-            if profile is not None:
-                self._prune_prompt_revisions(session, profile)
+            for profile_id in profile_ids:
+                self._prune_prompt_revisions(session, session.get(BotDrawingPromptProfileRow, profile_id))
             return True
 
     def purge_records(self, *, limit: int = 100) -> int:
@@ -1529,7 +1576,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 BotDrawingTaskRow.deletion_state == "deleted",
                 BotDrawingTaskRow.deleted_at <= datetime.now(UTC) - timedelta(days=30),
                 BotDrawingTaskRow.cleanup_status == "done", BotDrawingTaskRow.input_bytes.is_(None),
-                BotDrawingTaskRow.output_bytes.is_(None),
+                BotDrawingTaskRow.output_bytes.is_(None), BotDrawingTaskRow.intermediate_bytes.is_(None),
                 BotDrawingTaskRow.generation_status.in_(("succeeded", "failed", "expired", "cancelled")))
             candidates = candidates.order_by(BotDrawingTaskRow.created_at, BotDrawingTaskRow.id).limit(limit).with_for_update(skip_locked=True)
             return session.execute(delete(BotDrawingTaskRow).where(BotDrawingTaskRow.id.in_(candidates))).rowcount
@@ -1617,7 +1664,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             group = session.get(BotDrawingGroupModeRow, (service_id, source.target_id)) if source.scope_kind == "qq_group" else None
             return group.mode if group else "green"
 
-    def preview_media(self, service_id: UUID, task_id: UUID) -> tuple[str, str]:
+    def preview_media(self, service_id: UUID, task_id: UUID, *, intermediate=False) -> tuple[str, str]:
         with self.sessions() as session:
             task = session.get(BotDrawingTaskRow, task_id)
             if task is None or task.service_id != service_id or task.deletion_state != "visible":
@@ -1625,6 +1672,10 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             group = (session.get(BotDrawingGroupModeRow, (service_id, task.target_id))
                      if task.origin == "qq" and task.scope_kind == "qq_group" else None)
             mode = (group.mode if group else "green") if task.origin == "qq" else task.audit_mode
+            if intermediate:
+                if task.generation_status != "succeeded" or not _visible_intermediate(task, mode):
+                    raise ValueError("drawing_media_unavailable")
+                return task.intermediate_reference, task.intermediate_sha256
             if task.generation_status != "succeeded" or not _preview_visible(
                     task.origin, task.output_reference, task.media_expires_at, mode, task.audit_status,
                     task.audit_sha256, task.output_sha256, task.audit_model_revision, task.audit_policy_version):
@@ -1896,13 +1947,21 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             self._check_queue_capacity(session, endpoint_key)
             self._reserve_media(session, service_id, input_bytes or 0)
             now = datetime.now(UTC)
+            chained = bool(revision.bindings.get("secondary_positive"))
+            stages = None if chained else split_stage_prompt(positive, stored=True)
+            if stages and not chained:
+                raise ValueError("drawing_stage_unsupported")
             task = BotDrawingTaskRow(id=task_id, service_id=service_id, operation="draw", origin="admin_preview",
                 preset_id=preset.id, preset_revision=revision.revision, dependency_signature=revision.dependency_signature,
-                drawing_version=settings.row_version, intent_mode="direct", positive=positive, negative=negative,
-                prompt_input=prompt_input,
+                capture_intermediate=bool(revision.bindings.get("secondary_positive")),
+                drawing_version=settings.row_version, intent_mode="wish" if stages else "direct",
+                positive=positive, negative=negative, prompt_input=prompt_input, wish_text=positive if stages else None,
+                prompt_workflow_name=preset.name if stages else None, prompt_status="waiting" if stages else "ready",
                 seed=seed, input_reference=input_reference, input_sha256=input_sha256, input_bytes=input_bytes,
                 endpoint_key=endpoint_key, comfy_endpoint=settings.comfy_base_url, prompt_id=uuid4(), audit_mode=mode, created_at=now,
                 expires_at=now + timedelta(seconds=1800))
+            if chained:
+                self.configure_stage_prompts(session, settings, revision, task, positive, preset.name)
             session.add(task)
             session.flush()
             self.add_mutation(session, key, digest, {"task_id": str(task.id)}, bot_service_id=service_id)
@@ -1927,7 +1986,6 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             if (preset is None or preset.service_id != task.service_id or preset.current_revision != task.preset_revision
                     or revision is None or revision.dependency_signature != task.dependency_signature):
                 raise ValueError("drawing_route_changed")
-            revision.validation_state, revision.validated_at = "ready", datetime.now(UTC)
             revision.measured_peak_bytes = measured_peak_bytes
             task.media_expires_at = datetime.now(UTC) + timedelta(hours=24)
             task.reply_kind = "image"
@@ -1987,6 +2045,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
             chosen = current.decision.workflow
             settings = session.get(BotDrawingSettingsRow, service_id)
             preset = session.get(BotDrawingPresetRow, chosen.id)
+            revision = session.get(BotDrawingRevisionRow, (chosen.id, chosen.revision)) if current.kind == "image_edit" else None
+            capture = revision is not None and bool((revision.bindings or {}).get("secondary_positive"))
             now = datetime.now(UTC)
             task = BotDrawingTaskRow(id=task_id or uuid4(), service_id=service_id, operation="draw", origin="qq",
                 scope_kind=source.scope_kind, target_id=source.target_id, sender_id=source.sender_id,
@@ -1994,6 +2054,7 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 preset_revision=chosen.revision, dependency_signature=current.dependency_signature,
                 ai_version=current.ai_version, drawing_version=current.drawing_version,
                 chat_profile_id=current.chat_profile_id,
+                capture_intermediate=bool(capture),
                 intent_mode=current.intent.mode, positive=positive, negative=negative, wish_text=wish_text,
                 prompt_input=prompt_input,
                 prompt_workflow_name=preset.name if wish_text is not None else None,
@@ -2005,6 +2066,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 reference_message_id=reference_message_id, endpoint_key=endpoint_key,
                 comfy_endpoint=settings.comfy_base_url, prompt_id=uuid4(),
                 audit_mode=current.group_mode, created_at=now, expires_at=now + timedelta(seconds=1800))
+            if capture:
+                self.configure_stage_prompts(session, settings, revision, task, positive or wish_text or "", preset.name)
             session.add(task)
             session.flush()
             self.add_mutation(session, key, digest, {"task_id": str(task.id)}, bot_service_id=service_id)
@@ -2097,7 +2160,8 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 raise ValueError("drawing_task_conflict")
             return version
 
-    def reserve_output(self, task_id: UUID, *, expected_version: int, size: int, checksum: str) -> int:
+    def reserve_output(self, task_id: UUID, *, expected_version: int, size: int, checksum: str,
+                       intermediate: bool = False) -> int:
         if (type(size) is not int or not 0 < size <= 8 * 1024 * 1024 or not isinstance(checksum, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", checksum)):
             raise ValueError("drawing_output_invalid")
@@ -2109,12 +2173,17 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                         and not (task.endpoint_key == ONLINE_ENDPOINT and task.generation_status == "submitting"
                                  and task.online_request_state == "received"))):
                 raise ValueError("drawing_task_conflict")
-            if task.output_bytes is not None:
-                if task.output_bytes != size or task.output_sha256 != checksum:
+            if intermediate and not task.capture_intermediate:
+                raise ValueError("drawing_task_conflict")
+            kind = "intermediate" if intermediate else "output"
+            if getattr(task, kind + "_bytes") is not None:
+                if getattr(task, kind + "_bytes") != size or getattr(task, kind + "_sha256") != checksum:
                     raise ValueError("drawing_media_conflict")
                 return task.row_version
             self._reserve_media(session, task.service_id, size)
-            task.output_bytes, task.output_sha256, task.row_version = size, checksum, task.row_version + 1
+            setattr(task, kind + "_bytes", size)
+            setattr(task, kind + "_sha256", checksum)
+            task.row_version += 1
             return task.row_version
 
     def registration_unknown(self, task_id: UUID, *, expected_version: int, boot_id: str, execution_hash: str) -> int:
@@ -2165,6 +2234,14 @@ class BotDrawingRepository(DrawingPromptRepository, MemeRepositoryBase):
                 raise ValueError("drawing_task_conflict")
             if before == "submitting" and after == "succeeded" and task.endpoint_key != ONLINE_ENDPOINT:
                 raise ValueError("drawing_transition_invalid")
+            if any(key.startswith("intermediate_") for key in values):
+                if (after != "succeeded" or not task.capture_intermediate or not task.intermediate_bytes
+                        or values.get("intermediate_reference") != f"al1s-drawing/{task.id}/intermediate.png"
+                        or values.get("intermediate_audit_sha256") != task.intermediate_sha256
+                        or values.get("intermediate_audit_status") not in {"allow", "block", "unknown"}
+                        or values.get("intermediate_audit_model_revision") != MODEL_REVISION
+                        or values.get("intermediate_audit_policy_version") != POLICY_VERSION):
+                    raise ValueError("drawing_output_invalid")
             if after == "running" and (task.resource_registration_state != "confirmed"
                                        or not task.prompt_transport_started
                                        or not isinstance(task.execution_hash, str)

@@ -2,11 +2,13 @@ import base64
 import hashlib
 import inspect
 import json
+import logging
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
+from .safety import write_intermediate
 
 _VISION_FILES = {
     "model-00001-of-00002.safetensors": "30a01a0556622645a3cce87b655bbbbbc1f170c196099f1b666c93202c3339a9",
@@ -214,12 +216,25 @@ def build_nodes(registry, native_nodes, *, current_job, folder_paths=None, verif
             def INPUT_TYPES(cls):
                 schema = _schema(save_native)
                 schema.pop("hidden", None)
+                schema.setdefault("optional", {})["intermediate_image"] = ("IMAGE",)
                 return schema
-            def process(self, images, filename_prefix, al1s_prompt_id):
+            def process(self, images, filename_prefix, al1s_prompt_id, intermediate_image=None):
                 check(al1s_prompt_id)
                 if filename_prefix != f"al1s-drawing/{al1s_prompt_id}/output" or len(images) != 1:
                     raise ValueError("resource_output_invalid")
-                return save_native().save_images(images, filename_prefix, prompt=None, extra_pnginfo=None)
+                saver = save_native()
+                result = saver.save_images(images, filename_prefix, prompt=None, extra_pnginfo=None)
+                if intermediate_image is not None:
+                    try:
+                        if len(intermediate_image) != 1:
+                            raise ValueError("resource_output_invalid")
+                        pixels = intermediate_image[0].detach().cpu().numpy()
+                        png = BytesIO()
+                        Image.fromarray((pixels * 255).clip(0, 255).astype("uint8")).save(png, format="PNG", compress_level=4)
+                        write_intermediate(saver.output_dir, al1s_prompt_id, png.getvalue())
+                    except (OSError, ValueError, RuntimeError) as error:
+                        logging.getLogger(__name__).warning("intermediate_image_not_saved:%s", type(error).__name__)
+                return result
         result["AL1SSaveImage"] = Save
 
     native = native_nodes.get("WD14Tagger|pysssss")

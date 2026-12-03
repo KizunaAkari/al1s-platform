@@ -18,8 +18,8 @@ from al1s.meme_workshop.images import MAX_BYTES, MAX_PIXELS
 MAX_IMAGE_DATA = 12 * 1024 * 1024
 _IMAGE_DATA = re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$")
 _FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
-_REFERENCE = re.compile(r"^al1s-drawing/([0-9a-f-]{36})/(input\.(?:png|jpeg|webp)|output\.(?:png|gif))$")
-_OWNED_FILE = re.compile(r"^(?:input\.(?:png|jpeg|webp)|output\.(?:png|gif)|\.(?:input\.(?:png|jpeg|webp)|output\.(?:png|gif))\.[0-9a-f]{32}\.tmp)$")
+_REFERENCE = re.compile(r"^al1s-drawing/([0-9a-f-]{36})/(input\.(?:png|jpeg|webp)|output\.(?:png|gif)|intermediate\.png)$")
+_OWNED_FILE = re.compile(r"^(?:input\.(?:png|jpeg|webp)|output\.(?:png|gif)|intermediate\.png|\.(?:input\.(?:png|jpeg|webp)|output\.(?:png|gif)|intermediate\.png)\.[0-9a-f]{32}\.tmp)$")
 _MARKER = '.al1s-owner'
 
 
@@ -138,10 +138,10 @@ class DrawingMediaStore:
             os.close(fd)
 
     def put(self, task_id: UUID, kind: str, body: bytes) -> tuple[str, str]:
-        if kind not in {"input", "output"}:
+        if kind not in {"input", "output", "intermediate"}:
             raise ValueError("drawing_media_reference_invalid")
         fmt = _image_format(body, allow_gif=kind == "output")
-        if kind == "output" and fmt not in {"png", "gif"}:
+        if (kind == "output" and fmt not in {"png", "gif"}) or (kind == "intermediate" and fmt != "png"):
             raise ValueError("drawing_image_invalid")
         name, digest = f"{kind}.{fmt}", hashlib.sha256(body).hexdigest()
         with self._staging_lock, self._directory(task_id, create=True) as (directory, directory_fd):

@@ -44,11 +44,12 @@ class LocalModelManager:
     local_runtime = True
 
     def __init__(self, runtime, repository, history, media_root, *, stickers=None, client_factory=create_client,
-                 resource_factory=DrawingComfyClient, gpu_queue=None):
+                 resource_factory=DrawingComfyClient, gpu_queue=None, memory=None):
         self.runtime, self.repository, self.history = runtime, repository, history
         self.media_root, self.stickers, self.client_factory = media_root, stickers, client_factory
         self.resource_factory = resource_factory
         self.gpu_queue = gpu_queue
+        self.memory = memory
         self._text_slots = asyncio.Semaphore(2)
         self._active, self._staged, self._policies, self._disabled = {}, {}, {}, {}
         self._pending_unpins = {}
@@ -155,7 +156,7 @@ class LocalModelManager:
             policy = self._policies.setdefault(record.service_id, SmartReplyPolicy())
             executor = AiExecutor(profiles, self.history, self.media_root, policy=policy,
                                   stickers=self.stickers, stt=stt, tts=tts, vision=vision,
-                                  text_slots=self._text_slots)
+                                  text_slots=self._text_slots, memory=self.memory)
             snapshot = _Snapshot(record.service_id, record.desired_version, executor,
                                  profiles, role_clients.get('vision'), clients, role_clients, comfy)
             self._staged.setdefault(record.service_id, []).append(snapshot)

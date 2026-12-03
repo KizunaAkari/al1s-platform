@@ -15,6 +15,10 @@ use super::terminals::{correlation, result};
 use super::{AdminSessions, RequestId, admin, reply, require_admin};
 use crate::target_devices::{AdbObservation, Discover, Mode, Store};
 
+#[cfg(test)]
+#[path = "../../../../../../automation-tests/rust/target_device_pagination.rs"]
+mod pagination_tests;
+
 #[derive(Clone)]
 struct Context {
     store: Store,
@@ -72,7 +76,19 @@ fn authorization(headers: &HeaderMap) -> &str {
 struct Discoveries {
     terminal_id: Uuid,
     after_id: Option<Uuid>,
-    limit: Option<u8>,
+    #[serde(default = "default_limit", deserialize_with = "parse_limit")]
+    limit: u8,
+}
+
+fn default_limit() -> u8 {
+    50
+}
+
+fn parse_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    match u8::deserialize(deserializer)? {
+        limit @ 1..=100 => Ok(limit),
+        _ => Err(serde::de::Error::custom("page limit out of range")),
+    }
 }
 
 async fn discoveries(
@@ -87,14 +103,10 @@ async fn discoveries(
     let Ok(Query(query)) = query else {
         return invalid();
     };
-    let limit = query.limit.unwrap_or(50);
-    if !(1..=100).contains(&limit) {
-        return invalid();
-    }
     result(
         state
             .store
-            .discoveries(query.terminal_id, query.after_id, limit)
+            .discoveries(query.terminal_id, query.after_id, query.limit)
             .await,
         StatusCode::OK,
         &id,
@@ -228,7 +240,8 @@ async fn connect(
 #[derive(Deserialize)]
 struct Page {
     after_id: Option<Uuid>,
-    limit: Option<u8>,
+    #[serde(default = "default_limit", deserialize_with = "parse_limit")]
+    limit: u8,
 }
 
 async fn list(
@@ -243,12 +256,8 @@ async fn list(
     let Ok(Query(query)) = query else {
         return invalid();
     };
-    let limit = query.limit.unwrap_or(50);
-    if !(1..=100).contains(&limit) {
-        return invalid();
-    }
     result(
-        state.store.list(query.after_id, limit).await,
+        state.store.list(query.after_id, query.limit).await,
         StatusCode::OK,
         &id,
     )

@@ -90,7 +90,10 @@ def make_local_ai(worker, sessions, cipher, quant_process, freqtrade_client, *,
     runtime = LocalAiRuntime()
     service = BotAiService(repository, runtime, MediaManager(media_root),
         AiSender(repository, media_root), quant_process, freqtrade_client, worker.send_ai_meme)
-    manager = LocalModelManager(runtime, repository, history, media_root, stickers=stickers, gpu_queue=gpu_queue)
+    from al1s.bot_ai.long_memory import ConversationMemory
+    memory = ConversationMemory(Path('/app/llbot/data/ai/long-memory'), Path('/opt/al1s-memory-model'))
+    manager = LocalModelManager(runtime, repository, history, media_root, stickers=stickers,
+                                gpu_queue=gpu_queue, memory=memory)
     controller = ConfigController(repository, manager, runtime, service)
     service.sticker_importer = controller.import_sticker
     worker._ai_adapter = service

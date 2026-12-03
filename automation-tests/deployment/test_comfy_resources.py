@@ -636,7 +636,8 @@ def test_release_remains_deferred_until_owned_cache_is_cleared(tmp_path):
     asyncio.run(run())
 
 
-def test_release_removes_only_terminal_owned_comfy_output(tmp_path):
+@pytest.mark.parametrize("capture", [True, False])
+def test_release_removes_only_terminal_owned_comfy_output(tmp_path, capture):
     import asyncio
     import threading
 
@@ -648,6 +649,10 @@ def test_release_removes_only_terminal_owned_comfy_output(tmp_path):
         directory.mkdir(parents=True)
         image = directory / 'output_00001_.png'
         image.write_bytes(b'owned preview')
+        from al1s_resources.safety import write_intermediate
+        write_intermediate(tmp_path, prompt, b'first stage')
+        graph = {'9': {'class_type': 'AL1SSaveImage', 'inputs': {
+            'intermediate_image': ['4', 0]} if capture else {}}}
         other = directory / 'user-file.txt'
         other.write_bytes(b'keep')
         foreign = tmp_path / 'al1s-drawing' / str(uuid4())
@@ -660,20 +665,26 @@ def test_release_removes_only_terminal_owned_comfy_output(tmp_path):
             queue = []
             currently_running = {}
             def get_history(self, prompt_id=None):
-                return {prompt: {'prompt': (0, prompt, {}, {'client_id': 'owner'}, []),
+                return {prompt: {'prompt': (0, prompt, graph, {'client_id': 'owner'}, []),
                     'status': {'status_str': 'success'}, 'outputs': output}}
         class Scheduler:
             def refresh(self): pass
         class Web:
             @staticmethod
             def json_response(value, status=200): return status, value
+            @staticmethod
+            def Response(body, content_type): return 200, body
         class Request:
             headers = {'Authorization': 'Bearer secret'}
             match_info = {'prompt': prompt}
+            query = {'filename': 'intermediate.png'}
         handlers = build_handlers(registry, Queue(), Scheduler(), token='secret', web=Web,
                                   output_root=tmp_path, inspect_callback=lambda *_: {})
+        stage = await handlers['output'](Request())
+        assert stage == ((200, b'first stage') if capture else (409, {'error': 'resource_output_invalid'}))
         assert (await handlers['release'](Request()))[1]['status'] == 'retained'
         assert not image.exists() and other.read_bytes() == b'keep'
+        assert (directory / 'intermediate.png').exists() is not capture
         assert (foreign / 'output_00001_.png').read_bytes() == b'foreign'
         assert (await handlers['release'](Request()))[1]['status'] == 'retained'
     asyncio.run(run())
@@ -878,6 +889,9 @@ def test_qwen_image_encoder_is_cached_by_type_and_rejects_unapproved_types():
     assert loader.process("encoder", "qwen_image", prompt) is result
     assert registry.owns_value(result[0])
     assert calls == [("encoder", "qwen_image", "default")]
+    krea = loader.process("encoder", "krea2", prompt)
+    assert krea is not result and loader.process("encoder", "krea2", prompt) is krea
+    assert calls[-1] == ("encoder", "krea2", "default")
     with pytest.raises(ValueError, match="resource_model_type_invalid"):
         loader.process("encoder", "flux2", prompt)
 

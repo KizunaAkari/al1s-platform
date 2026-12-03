@@ -93,6 +93,7 @@ _V6 = "comfy-0.43-bb878b9-al1s-v6"
 _V7 = "comfy-0.43-bb878b9-al1s-v7"
 _V8 = "comfy-0.43-bb878b9-al1s-v8"
 _V9 = "comfy-0.43-bb878b9-al1s-v9"
+_V10 = "comfy-0.43-bb878b9-al1s-v10"
 _V9_NODES = frozenset({"LatentUpscaleBy", "ImageScaleBy", "UltimateSDUpscale"})
 _LEGACY_V8_NODES = frozenset(_POLICIES) - _V9_NODES
 _LEGACY_V6_NODES = _LEGACY_V5_NODES | frozenset({
@@ -105,6 +106,10 @@ def compatible_inspection(result: dict, expected_adapter: str, nodes: list[str])
     actual = result.get("adapter")
     if actual == expected_adapter:
         return result
+    if actual == _V10 and expected_adapter == _V9 and set(nodes) <= _POLICIES.keys():
+        return {**result, "adapter": expected_adapter}
+    if actual == _V10:
+        actual = _V9  # v10 retains every v9 node and encoder mode.
     if ((actual in {_V6, _V7, _V8, _V9} and expected_adapter == _V5
          and set(nodes) <= _LEGACY_V5_NODES)
             or (actual in {_V7, _V8, _V9} and expected_adapter == _V6
@@ -171,7 +176,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         raise ValueError("drawing_node_schema_invalid")
     result = {}
     for name in dict.fromkeys(class_types):
-        if name in _V9_NODES and adapter_version != _V9:
+        if name in _V9_NODES and adapter_version not in {_V9, _V10}:
             raise ValueError("drawing_node_unsupported")
         policy = _POLICIES.get(name)
         if policy is None:
@@ -184,7 +189,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         required = inputs.get("required") if isinstance(inputs, dict) else None
         actual_outputs = node.get("output")
         if name == "TextEncodeQwenImage21":
-            if adapter_version not in {_V7, _V8, _V9} or not isinstance(inputs, dict):
+            if adapter_version not in {_V7, _V8, _V9, _V10} or not isinstance(inputs, dict):
                 raise ValueError("drawing_node_unsupported")
             required = _qwen_single_image_inputs(inputs)
         if (not isinstance(required, dict) or set(required) != set(fields)
@@ -195,6 +200,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         if name in {"UNETLoader", "CLIPLoader"}:
             field = "weight_dtype" if name == "UNETLoader" else "type"
             allowed = (("default",) if name == "UNETLoader" else
+                       ("moss_image", "qwen_image", "krea2") if adapter_version == _V10 else
                        ("moss_image", "qwen_image") if adapter_version in {_V7, _V8, _V9}
                        else ("moss_image",))
             if field_caps[field].choices is None or not set(allowed) <= set(field_caps[field].choices):

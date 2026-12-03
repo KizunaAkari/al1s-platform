@@ -17,11 +17,12 @@ from websockets.asyncio.client import connect
 
 from al1s.adapters.postgres.meme_base import fingerprint
 from al1s.bot_ai.contracts import AiEnvelope
-from al1s.bot_ai.drawing_inference import split_negative_marker
+from al1s.bot_ai.drawing_inference import split_negative_marker, split_stage_prompt
 from al1s.bot_drawing.contracts import PromptIntent
 from al1s.meme_workshop.contracts import CommandSource
 from .capabilities import compatible_inspection
 from .moderation import AuditDecision, MODEL_REVISION, POLICY_VERSION
+from .prompt_model import QWEN_EDIT_GUIDANCE, local_prompt_guidance
 from .media import _image_format
 from .tagger import extract_tags, tag_workflow
 from .workflow import instantiate_workflow, managed_graph, workflow_prompts
@@ -612,8 +613,8 @@ class DrawingTaskRunner:
 
     async def cleanup_media(self, task_id):
         task = await asyncio.to_thread(self.repository.task_for_worker, task_id)
-        for kind in ("input", "output"):
-            if kind == "output" and task.get("output_reference"):
+        for kind in ("input", "output", "intermediate"):
+            if kind in {"output", "intermediate"} and task.get(f"{kind}_reference"):
                 continue
             size, checksum = task.get(f"{kind}_bytes"), task.get(f"{kind}_sha256")
             if not size or not checksum:
@@ -622,6 +623,8 @@ class DrawingTaskRunner:
             if reference is None and kind == "output":
                 extension = "gif" if task.get("endpoint_key") == "openai-images" and _online_output_format(task) == "gif" else "png"
                 reference = f"al1s-drawing/{task_id}/output.{extension}"
+            if reference is None and kind == "intermediate":
+                reference = f"al1s-drawing/{task_id}/intermediate.png"
             if not reference:
                 raise ValueError("drawing_media_reference_invalid")
             await asyncio.to_thread(self.media.delete_if_present, reference, expected_sha256=checksum)
@@ -635,7 +638,7 @@ class DrawingTaskRunner:
                 return
             if task["deletion_state"] != "deleting":
                 raise ValueError("drawing_delete_pending")
-            for kind in ("input", "output"):
+            for kind in ("input", "output", "intermediate"):
                 size, checksum = task.get(f"{kind}_bytes"), task.get(f"{kind}_sha256")
                 if not size and not checksum and not task.get(f"{kind}_reference"):
                     continue
@@ -645,6 +648,8 @@ class DrawingTaskRunner:
                 if reference is None and kind == "output":
                     extension = "gif" if task.get("endpoint_key") == "openai-images" and _online_output_format(task) == "gif" else "png"
                     reference = f"al1s-drawing/{task_id}/output.{extension}"
+                if reference is None and kind == "intermediate":
+                    reference = f"al1s-drawing/{task_id}/intermediate.png"
                 if not reference:
                     raise ValueError("drawing_media_reference_invalid")
                 self.media.delete_if_present(reference, expected_sha256=checksum)
@@ -692,28 +697,63 @@ class DrawingTaskRunner:
         signature = fingerprint({key: dependencies[key] for key in ("adapter", "nodes", "assets")})
         if signature != task["dependency_signature"]:
             raise ValueError("drawing_dependency_changed")
+        prompt_options = {"mode": task.get("audit_mode") or "green",
+                          "refinement_negative": (task.get("model_prompt_output") or {}).get("negative", "")}
+        if task.get("stage_prompts") is not None:
+            prompt_options["stage_prompts"] = task["stage_prompts"]
         execution = instantiate_workflow(workflow, task["positive"], task["negative"] or "",
                                          image_data=image_data, seed=task["seed"], prompt_id=task["prompt_id"],
-                                         mode=task.get("audit_mode") or "green")
-        managed = managed_graph(execution.graph, task["prompt_id"])
+                                         **prompt_options)
+        source = None
+        if task.get("capture_intermediate"):
+            # The validated two-stage Qwen graph has exactly one VAEEncode bridge into the second sampler.
+            [refinement_sampler] = [node for node in workflow.graph.values() if node["class_type"] == "KSampler"
+                         and node["inputs"]["positive"] == [workflow.bindings.secondary_positive.node_id, 0]]
+            bridge = workflow.graph[refinement_sampler["inputs"]["latent_image"][0]]
+            source = bridge["inputs"]["pixels"]
+        managed = managed_graph(execution.graph, task["prompt_id"], intermediate_source=source)
         return PreparedExecution(managed.graph, managed.graph_hash,
             sorted({item["class_type"] for item in execution.graph.values()}), dependencies["assets"], signature,
             managed.output.node_id, dependencies["adapter"],
             {key: value["class_type"] for key, value in workflow.source_graph.items()},
-            workflow_prompts(workflow.bindings, task["positive"], task["negative"] or "",
-                             mode=task.get("audit_mode") or "green"))
+            workflow_prompts(workflow.bindings, task["positive"], task["negative"] or "", **prompt_options))
 
     async def _expand_prompt(self, task_id):
         try:
-            profile_id, revision = await asyncio.to_thread(self.repository.begin_prompt_expansion, task_id)
+            selection = await asyncio.to_thread(self.repository.begin_prompt_expansion, task_id)
             task = await asyncio.to_thread(self.repository.task_for_worker, task_id)
             intent = PromptIntent(mode="wish", negative=task.get("negative") or "",
                                   lora_keys=tuple(task.get("requested_lora_keys") or ()))
-            positive_text, marked_negative = split_negative_marker(task["wish_text"])
-            user_text = positive_text if marked_negative and marked_negative in intent.negative else task["wish_text"]
+            if isinstance(selection, dict):
+                for stage in ("edit", "refine"):
+                    item = selection[stage]
+                    if item["positive"] is not None:
+                        continue
+                    prefix = "edit_" if stage == "edit" else ""
+                    profile = task[prefix + "prompt_profile_id"]
+                    version = task[prefix + "prompt_profile_revision"]
+                    _, _, result = await self.prompt_model.expand_drawing(
+                        task["service_id"], profile, version, item["input"], intent,
+                        workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [],
+                        refinement=stage == "refine", guidance=QWEN_EDIT_GUIDANCE if stage == "edit" else "")
+                    await asyncio.to_thread(self.repository.finish_stage_prompt, task_id, stage, profile, version, result)
+                return
+            profile_id, revision = selection
+            stages = split_stage_prompt(task.get("positive") or "", stored=True)
+            guidance = ""
+            if stages:
+                user_text = stages[1]
+            else:
+                positive_text, marked_negative = split_negative_marker(task["wish_text"])
+                user_text = positive_text if marked_negative and marked_negative in intent.negative else task["wish_text"]
+                if task.get("endpoint_key") == self.endpoint_key:
+                    workflow = await asyncio.to_thread(self.repository.get_workflow, task["service_id"],
+                                                       task["preset_id"], task["preset_revision"])
+                    guidance = local_prompt_guidance(workflow)
             positive, negative, model_prompt = await self.prompt_model.expand_drawing(
                 task["service_id"], profile_id, revision, user_text, intent,
-                workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [])
+                workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [],
+                refinement=bool(stages), guidance=guidance)
             await asyncio.to_thread(self.repository.finish_prompt_expansion,
                                     task_id, profile_id, revision, positive, negative, model_prompt)
         except asyncio.CancelledError:
@@ -779,6 +819,8 @@ class DrawingTaskRunner:
         try:
             state = await client.state()
             boot = state["boot_id"]
+            if task.get("capture_intermediate") and not state.get("intermediate_image"):
+                raise ValueError("drawing_resources_unsupported")
             if task["boot_id"] is not None and task["boot_id"] != boot:
                 try:
                     await asyncio.to_thread(self.repository.reset_unsubmitted_after_restart, task_id,
@@ -1138,8 +1180,7 @@ class DrawingTaskRunner:
                 "drawing_audit_blocked": "生成结果未通过本群的绿色模式审核。",
                 "drawing_audit_unknown": "图片审核暂不可用或无法确认，本次未发送图片。",
                 "drawing_negative_unsupported": "绿色模式需要工作流配置负面提示词入口，请联系管理员。",
-                "drawing_stage_invalid": ("请按（编辑）内容（补全）内容填写两个阶段，"  # noqa: RUF001
-                                          "负面条件放在最后。"),
+                "drawing_stage_invalid": "请用 /2 或【补全】开始第二段，标记只写一次，后面要有补全内容。负面条件放在最后。",
                 "drawing_stage_unsupported": "当前工作流不支持分阶段提示词。",
                 "drawing_upscale_prompt_unsupported": ("纯放大只处理图片，"  # noqa: RUF001
                                                         "不支持分阶段或负面提示词。"),
@@ -1261,9 +1302,28 @@ class DrawingTaskRunner:
                 version = await asyncio.to_thread(self.repository.reserve_output, task_id,
                     expected_version=task["row_version"], size=len(body), checksum=checksum)
                 reference, checksum = await asyncio.to_thread(self.media.put, task_id, "output", body)
+                stage_fields = {}
+                if task.get("capture_intermediate"):
+                    try:
+                        stage = await client.download_intermediate(task["prompt_id"], task["service_id"],
+                            task["execution_hash"], output_node)
+                        audit = await self._audit(stage)
+                        stage_hash = hashlib.sha256(stage).hexdigest()
+                        if audit.image_sha256 != stage_hash or audit.status not in {"allow", "block", "unknown"}:
+                            raise ValueError("drawing_audit_image_changed")
+                        version = await asyncio.to_thread(self.repository.reserve_output, task_id,
+                            expected_version=version, size=len(stage), checksum=stage_hash, intermediate=True)
+                        stage_ref, _ = await asyncio.to_thread(self.media.put, task_id, "intermediate", stage)
+                        stage_fields = dict(intermediate_reference=stage_ref, intermediate_audit_status=audit.status,
+                            intermediate_audit_sha256=stage_hash, intermediate_audit_model_revision=audit.model_revision,
+                            intermediate_audit_policy_version=audit.policy_version)
+                    except (OSError, ValueError, TimeoutError, httpx.HTTPError) as error:
+                        if str(error) == "drawing_task_conflict":
+                            raise
+                        logging.getLogger(__name__).warning("drawing_intermediate_unavailable:%s", type(error).__name__)
                 version = await asyncio.to_thread(self.repository.transition, task_id, task["generation_status"],
                     "succeeded", expected_version=version, finished_at=datetime.now(UTC),
-                    output_reference=reference, output_sha256=checksum, output_bytes=len(body))
+                    output_reference=reference, output_sha256=checksum, output_bytes=len(body), **stage_fields)
                 version, cleaned = await self._release(task, client, version, pending_result=True)
                 released = True
                 version = await asyncio.to_thread(self.repository.set_stage, task_id, "output_audit",

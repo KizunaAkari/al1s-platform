@@ -275,6 +275,12 @@ class DrawingComfyClient:
                                    params={"filename": filename}, limit=MAX_BYTES)
         return _image(body)
 
+    async def download_intermediate(self, prompt_id: UUID, service_id: UUID, execution_hash: str, node_id: str) -> bytes:
+        result = await self.query(prompt_id, service_id, "draw", execution_hash)
+        owned_output(result, prompt_id, node_id, owner=self.owner)
+        return _image(await self._request("GET", f"{_RESOURCE}/jobs/{prompt_id}/output", resource=True,
+                                           params={"filename": "intermediate.png"}, limit=MAX_BYTES))
+
     async def delete_history(self, prompt_id: UUID, service_id: UUID, operation: str, execution_hash: str) -> bool:
         result = await self.query(prompt_id, service_id, operation, execution_hash)
         if result is None:

@@ -14,6 +14,10 @@ _NEGATIVE_MARKER = re.compile(
     re.IGNORECASE,
 )
 _STAGE_MARKER = re.compile(r"【\s*(编辑|补全)\s*】\s*[:\uFF1A]?\s*")
+_URL_OR_REFINE_SHORTCUT = re.compile(
+    r"(?:https?://|www\.|(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}/)[^\s<>【】，。；]*"
+    r"|(?<![\d/:\\])/2(?![\d./\\])", re.IGNORECASE
+)
 _STAGE_INPUT_MARKER = re.compile(
     r"(?:【\s*(编辑|补全)\s*】|（\s*(编辑|补全)\s*）|\(\s*(编辑|补全)\s*\)|"
     r"(?<![(（【])(编辑|补全)\s*[:：])\s*[:：]?\s*"
@@ -53,24 +57,41 @@ def split_negative_marker(text: str) -> tuple[str, str]:
     return positive, ", ".join(part for part in parts if part)
 
 
-def split_stage_prompt(text: str, *, stored: bool = False) -> tuple[str, str] | None:
+def split_stage_prompt(text: str, *, stored: bool = False, allow_partial: bool = False) -> tuple[str, str] | None:
     if not isinstance(text, str) or len(text) > 2000:
         raise ValueError("drawing_stage_invalid")
+    if allow_partial and not stored:
+        text = _URL_OR_REFINE_SHORTCUT.sub(lambda m: "【补全】" if m[0] == "/2" else m[0], text)
     markers = list((_STAGE_MARKER if stored else _STAGE_INPUT_MARKER).finditer(text))
     if not markers:
         return None
-    if (not stored and markers[0].group(4) and text[:markers[0].start()].strip(_STAGE_TRIM)
+    if (not stored and not allow_partial and markers[0].group(4) and text[:markers[0].start()].strip(_STAGE_TRIM)
             and not any(any(item.group(i) for i in range(1, 4)) for item in markers)):
         return None
     labels = [next(group for group in item.groups() if group is not None) for item in markers]
+    if allow_partial and len(markers) == 1:
+        marker = markers[0]
+        before, after = text[:marker.start()].strip(), text[marker.end():].strip()
+        if not after or (labels == ["编辑"] and before):
+            raise ValueError("drawing_stage_invalid")
+        return (after, "") if labels == ["编辑"] else (before, after)
     if (len(markers) != 2 or labels != ["编辑", "补全"]
             or text[:markers[0].start()].strip(_STAGE_TRIM)):
         raise ValueError("drawing_stage_invalid")
-    edit = text[markers[0].end():markers[1].start()].strip(_STAGE_TRIM)
+    edit = text[markers[0].end():markers[1].start()].strip()
     refine = text[markers[1].end():].strip(_STAGE_TRIM)
     if not edit or not refine:
         raise ValueError("drawing_stage_invalid")
     return edit, refine
+
+
+def routed_edit_prompt(text: str, aliases: list[str]) -> PromptIntent:
+    explicit = explicit_prompt(text, aliases, allow_english=True)
+    if explicit:
+        return explicit
+    positive, negative = split_negative_marker(text)
+    return PromptIntent(mode="direct", positive=positive.strip(), negative=negative,
+                        lora_keys=_mentioned_keys(positive, aliases))
 
 
 def explicit_stage_prompt(text: str, aliases: list[str]) -> PromptIntent | None:
@@ -78,11 +99,8 @@ def explicit_stage_prompt(text: str, aliases: list[str]) -> PromptIntent | None:
     stages = split_stage_prompt(positive)
     if stages is None:
         return None
-    clean = [_LORA_WORD.sub("", _LORA.sub("", part)).strip(_STAGE_TRIM) for part in stages]
-    if not all(clean):
-        raise ValueError("drawing_stage_invalid")
-    combined = f"【编辑】{clean[0]}\n【补全】{clean[1]}"
-    return PromptIntent(mode="direct", positive=combined, negative=negative,
+    combined = f"【编辑】{stages[0]}\n【补全】{stages[1]}"
+    return PromptIntent(mode="wish", positive=combined, negative=negative,
                         lora_keys=_mentioned_keys(positive, aliases))
 
 

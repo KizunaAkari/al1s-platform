@@ -32,6 +32,13 @@ def persona_command(text: str) -> str | None:
     return (match.group(1) or "").strip() if match else None
 
 
+def memory_command(text):
+    parts = text.strip().split(maxsplit=1)
+    if parts and parts[0] in {'我的记忆', '记住', '忘记记忆', '更正记忆'}:
+        return parts[0], parts[1].strip() if len(parts) > 1 else ''
+    return None
+
+
 def is_sticker_collect(event: object) -> bool:
     if (not isinstance(event, dict) or event.get("post_type") != "message"
             or event.get("message_type") != "group" or not isinstance(event.get("message"), list)
@@ -122,7 +129,8 @@ def parse_ai_event(event: object, settings: AiSettingsRecord) -> AiIncoming | No
     text = unicodedata.normalize("NFKC", "".join(words)).strip().casefold()
     collect = is_sticker_collect(event)
     wake = any(text.startswith(word.casefold()) for word in settings.wake_words)
-    command = persona_command(text) is not None
+    memory = all(p['type'] == 'text' for p in parts) and memory_command(''.join(words)) is not None
+    command = persona_command(text) is not None or memory
     reply_all = kind == "group" and target in settings.reply_all_groups
     smart = kind == "group" and target in settings.smart_reply_groups
     if (reply_all or smart) and not (at_self or wake or command):
@@ -145,6 +153,6 @@ def parse_ai_event(event: object, settings: AiSettingsRecord) -> AiIncoming | No
         scope_kind="qq_group" if kind == "group" else "qq_private", target_id=target,
         sender_id=sender), own, name, tuple(parts), tuple(mentions),
         reply_id if kind == "group" and not (at_self or wake or command or reply_all or smart) else None,
-        smart=smart, addressed=bool(at_self or wake), sticker_collect=collect,
+        smart=smart and not memory, addressed=bool(at_self or wake), sticker_collect=collect,
         collect_reply_id=reply_id if collect else None,
         collect_reply_invalid=bool(collect and (reply_count > 1 or (reply_count and not reply_id))))

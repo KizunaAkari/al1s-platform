@@ -24,7 +24,7 @@ def build_moss_nodes(registry, native_nodes, *, common, schema, check, cached, a
             def INPUT_TYPES(cls): return schema(native_clip)
             def process(self, clip_name, type, al1s_prompt_id, device="default"):
                 check(al1s_prompt_id)
-                if type not in {"moss_image", "qwen_image"} or device != "default":
+                if type not in {"moss_image", "qwen_image", "krea2"} or device != "default":
                     raise ValueError("resource_model_type_invalid")
                 digest = asset_hash(al1s_prompt_id, "text_encoders", clip_name)
                 return cached(al1s_prompt_id, cache_key("clip", digest, type, device),

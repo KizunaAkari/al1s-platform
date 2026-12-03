@@ -4,7 +4,7 @@ import json
 
 from .safety import read_output, remove_output
 
-ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v9"
+ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v10"
 MAX_REQUEST = 320 * 1024
 
 
@@ -35,6 +35,15 @@ def _terminal(queue, prompt, owner, *, success_only=False):
     allowed = {"success"} if success_only else {"success", "error"}
     return bool(isinstance(extra, dict) and extra.get("client_id") == owner
                 and isinstance(status, dict) and status.get("status_str") in allowed)
+
+
+def _captures_intermediate(queue, prompt):
+    row = queue.get_history(prompt_id=prompt).get(prompt, {})
+    native = row.get("prompt")
+    graph = native[2] if isinstance(native, (tuple, list)) and len(native) > 2 else None
+    return isinstance(graph, dict) and any(
+        isinstance(node, dict) and node.get("class_type") == "AL1SSaveImage"
+        and node.get("inputs", {}).get("intermediate_image") for node in graph.values())
 
 
 def _owned_output_filename(queue, prompt):
@@ -77,7 +86,8 @@ def build_handlers(registry, queue, scheduler, *, token, web, output_root, inspe
 
     @endpoint
     async def state(_request):
-        return {**registry.state(), **metrics(), "adapter": ADAPTER_VERSION, "release_status": scheduler.last_status}
+        return {**registry.state(), **metrics(), "adapter": ADAPTER_VERSION,
+                "intermediate_image": True, "release_status": scheduler.last_status}
 
     @endpoint
     async def inspect(request):
@@ -242,8 +252,11 @@ def build_handlers(registry, queue, scheduler, *, token, web, output_root, inspe
             if terminal and row["operation"] == "draw" and row["state"] not in {"started", "released"}:
                 return {"status": "deferred"}
             filename = _owned_output_filename(queue, prompt) if terminal and row["operation"] == "draw" else None
+            has_stage = terminal and row["operation"] == "draw" and _captures_intermediate(queue, prompt)
         if filename is not None:
             await asyncio.to_thread(remove_output, output_root, prompt, filename)
+        if has_stage:
+            await asyncio.to_thread(remove_output, output_root, prompt, "intermediate.png")
         with queue.mutex:
             terminal = _terminal(queue, prompt, row["owner"])
             status = registry.release(prompt, native_terminal=terminal)
@@ -262,6 +275,9 @@ def build_handlers(registry, queue, scheduler, *, token, web, output_root, inspe
             prompt = request.match_info["prompt"]
             row = registry.get(prompt)
             if row is None or not _terminal(queue, prompt, row["owner"], success_only=True):
+                raise ValueError("resource_output_invalid")
+            if request.query.get("filename") == "intermediate.png" and (
+                    row["operation"] != "draw" or not _captures_intermediate(queue, prompt)):
                 raise ValueError("resource_output_invalid")
             body = await asyncio.to_thread(read_output, output_root, prompt, request.query.get("filename", ""),
                                            max_bytes=8 * 1024 * 1024)

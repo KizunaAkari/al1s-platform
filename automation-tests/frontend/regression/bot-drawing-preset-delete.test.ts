@@ -1,6 +1,8 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import AiDrawingSettings from '@product/modules/bots/drawing/AiDrawingSettings.vue'
+import AiDrawingOnlinePresetEditor from '@product/modules/bots/drawing/AiDrawingOnlinePresetEditor.vue'
+import AiDrawingPresetEditor from '@product/modules/bots/drawing/AiDrawingPresetEditor.vue'
 import BotSectionContent from '@product/modules/bots/BotSectionContent.vue'
 
 const api = vi.hoisted(() => ({
@@ -28,7 +30,7 @@ beforeEach(() => {
   api.fetchDrawingPresets.mockResolvedValue([
     { id: 'local', number: 1, name: '本地预设', kind: 'txt2img', engine: 'comfy', enabled: true,
       revision: 1, row_version: 3, validation_state: 'ready', lora_keys: [] },
-    { id: 'online', number: 2, name: '线上预设', kind: 'both', engine: 'openai', enabled: true,
+    { id: 'online', number: 1, name: '线上预设', kind: 'both', engine: 'openai', enabled: true,
       revision: 1, row_version: 2, validation_state: 'ready', lora_keys: [] },
   ])
   api.fetchDrawingGroups.mockResolvedValue([{ group_id: '123', mode: 'green', restrict_workflows: true,
@@ -48,12 +50,132 @@ it('keeps the reusable content container and native fieldset behavior', () => {
   expect(wrapper.get('button').text()).toBe('保存')
 })
 
+it('pairs each stage with its own prompt and keeps unavailable results separate', async () => {
+  const task = { id: 'drawing-1', operation: 'draw', origin: 'admin_preview', generation_status: 'succeeded',
+    capture_intermediate: true, has_image: true, has_intermediate_image: false, prompt_status: 'ready',
+    submitted_prompt_source: 'reconstructed', submitted_prompt: { engine: 'comfy', stages: [
+      { positive: 'edit input', negative: '' }, { positive: 'final input', negative: 'refine negative' }] },
+    stage_prompts: { edit: { input: 'edit input', model: null, positive: 'edit input', negative: '' },
+      refine: { input: 'refine wish', model: 'fixture model', positive: 'generated tags', negative: '' } },
+    prompt_input: { text: 'original wish', negative: '' } }
+  api.fetchDrawingTasks.mockImplementation(async (_id, view) => ({ items: view === 'history' ? [task] : [] }))
+  api.fetchDrawingTask.mockResolvedValue(task)
+  api.fetchDrawingTaskImage.mockRejectedValue(new Error('fixture'))
+  const wrapper = mount(AiDrawingSettings, { props: { serviceId: 'service', active: false },
+    global: { stubs: { ElDrawer: { props: ['modelValue'], template: '<aside v-if="modelValue"><slot /></aside>' } } } })
+  await flushPromises()
+  await wrapper.get('[data-drawing-tab="tasks"]').trigger('click')
+  await wrapper.get('.drawing-history-row .drawing-actions button').trigger('click')
+  await flushPromises()
+  const [edit, refine] = wrapper.findAll('.drawing-result-card')
+  expect(edit!.text()).toContain('edit input')
+  expect(edit!.text()).toContain('暂无可查看的图片')
+  expect(edit!.text()).not.toContain('final input')
+  expect(refine!.text()).toContain('final input')
+  expect(refine!.get('[role="alert"]').text()).toContain('图片暂不可查看')
+  expect(refine!.get('details').text()).toContain('generated tags')
+  expect(wrapper.get('.drawing-task-detail').text()).toContain('根据任务保存的工作流版本还原')
+  expect(api.fetchDrawingTaskImage.mock.calls).toEqual([['service', 'drawing-1', 'final']])
+})
+
+it('shows the current image edit preset under the pp command', async () => {
+  api.fetchDrawingPresets.mockResolvedValueOnce([
+    { id: 'edit', number: 10, name: 'Qwen', kind: 'image_edit', engine: 'comfy', enabled: true,
+      revision: 1, row_version: 1, validation_state: 'ready', lora_keys: [] },
+  ])
+  const wrapper = mount(AiDrawingSettings, { props: { serviceId: 'service', active: false } })
+  await flushPromises()
+  expect(wrapper.get('[data-drawing-field="default-edit"]').text()).toContain('/pp10 Qwen')
+  expect(wrapper.get('section[aria-label="本地 ComfyUI"]').text()).toContain('/pp10')
+})
+
+it('edits only the sampler fed by the re-encoded image and saves its denoise as the preset default', async () => {
+  const graph = {
+    refine: { class_type: 'KSampler', inputs: { latent_image: ['encoded', 0], denoise: 0.15 } },
+    first: { class_type: 'KSampler', inputs: { latent_image: ['edit', 2], denoise: 1 } },
+    edit: { class_type: 'TextEncodeQwenImage21', inputs: { prompt: '', negative_prompt: '' } },
+    encoded: { class_type: 'VAEEncode', inputs: {} },
+    load: { class_type: 'LoadImage', inputs: { image: 'fixture.png' } },
+    pos: { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+    neg: { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+    save: { class_type: 'SaveImage', inputs: {} },
+  }
+  const binding = (node_id: string, input_name: string) => ({ node_id, input_name })
+  api.fetchDrawingPreset.mockResolvedValueOnce({ name: '串联', number: 11, kind: 'image_edit', enabled: true,
+    row_version: 2, aliases: {}, graph, bindings: { positive: binding('edit', 'prompt'), negative: binding('edit', 'negative_prompt'),
+      image: binding('load', 'image'), output: { node_id: 'save' }, positive_prefix: '', negative_prefix: '',
+      secondary_positive: binding('pos', 'text'), secondary_negative: binding('neg', 'text') } })
+  api.fetchDrawingLoras.mockResolvedValueOnce([])
+  const wrapper = mount(AiDrawingPresetEditor, { props: { serviceId: 'service', presetId: 'chain', open: true,
+    promptModels: [{ id: 'provider', name: 'Terra', model_id: 'fixture', row_version: 1, revision: 1,
+      adapter_kind: 'openai_compatible', base_url: '', network_mode: 'direct', secret_configured: true }] } })
+  await flushPromises()
+  const edit = wrapper.get<HTMLSelectElement>('[data-field="prompt-route-edit"]')
+  const refine = wrapper.get<HTMLSelectElement>('[data-field="prompt-route-refine"]')
+  expect([edit.element.value, refine.element.value]).toEqual(['direct', 'direct'])
+  await edit.setValue('provider')
+  await refine.setValue('active')
+  const denoise = wrapper.get<HTMLInputElement>('[data-field="refinement-denoise"]')
+  expect(denoise.element.type).toBe('number')
+  expect(denoise.element.value).toBe('0.15')
+  const json = wrapper.get<HTMLTextAreaElement>('[data-field="workflow-json"]')
+  const modified = JSON.parse(json.element.value)
+  modified.refine.inputs.denoise = 0.35
+  await json.setValue(JSON.stringify(modified))
+  expect(denoise.element.value).toBe('0.35')
+  const save = wrapper.get<HTMLButtonElement>('[data-action="save-preset"]')
+  for (const value of ['', '-0.1', '1.2', '0.256']) {
+    await denoise.setValue(value)
+    expect(denoise.attributes('aria-invalid')).toBe('true')
+    expect(save.element.disabled).toBe(true)
+    expect(JSON.parse(json.element.value)).toEqual(modified)
+  }
+  for (const value of ['0', '1', '0.25']) {
+    await denoise.setValue(value)
+    expect(save.element.disabled).toBe(false)
+    modified.refine.inputs.denoise = Number(value)
+    expect(JSON.parse(json.element.value)).toEqual(modified)
+  }
+  expect(api.saveDrawingPreset).not.toHaveBeenCalled()
+  await wrapper.get('[data-action="save-preset"]').trigger('click')
+  await flushPromises()
+  expect(api.saveDrawingPreset).toHaveBeenCalledWith('service', 'chain',
+    expect.objectContaining({ graph: modified, prompt_routes: { edit: 'provider', refine: 'active' } }), 2, expect.any(String))
+  delete modified.refine
+  await json.setValue(JSON.stringify(modified))
+  expect(wrapper.find('[data-field="refinement-denoise"]').exists()).toBe(false)
+})
+
+it('accepts an explicit number when creating a preset in either engine', async () => {
+  const props = { serviceId: 'service', presetId: null, open: true }
+  const local = mount(AiDrawingPresetEditor, { props })
+  await local.get('[data-field="preset-number"]').setValue('7')
+  const online = mount(AiDrawingOnlinePresetEditor, { props })
+  await online.get('[data-online-field="name"]').setValue('精细出图')
+  await online.get('form').trigger('submit')
+  expect(online.get('[role="alert"]').text()).toContain('编号')
+  await online.get('[data-online-field="number"]').setValue('7')
+  await online.get('form').trigger('submit')
+  expect(api.saveDrawingOnlinePreset).toHaveBeenCalledWith('service', null, expect.objectContaining({
+    name: '精细出图', number: 7,
+  }), 0, expect.any(String))
+})
+
 it('confirms deletion and retains unrelated unsaved settings and group choices', async () => {
   const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
   const wrapper = mount(AiDrawingSettings, { props: { serviceId: 'service', active: false } })
   await flushPromises()
   await wrapper.get('[data-drawing-field="event-url"]').setValue('ws://edited')
   await wrapper.get('[data-drawing-tab="workflows"]').trigger('click')
+  const local = wrapper.get('section[aria-label="本地 ComfyUI"]')
+  const online = wrapper.get('section[aria-label="线上 API"]')
+  expect(local.findAll('article strong').map(el => el.text())).toEqual(['本地预设'])
+  expect(online.findAll('article strong').map(el => el.text())).toEqual(['线上预设'])
+  expect(local.text()).toContain('/wf1')
+  expect(online.text()).toContain('/gpt1')
+  expect(wrapper.get('[data-drawing-field="default-online"]').text()).toContain('/gpt1')
+  expect(local.text()).toContain('导入工作流')
+  expect(online.text()).toContain('试运行（计费）')
   await wrapper.get('[aria-label="删除工作流 本地预设"]').trigger('click')
   expect(api.deleteDrawingPreset).not.toHaveBeenCalled()
 

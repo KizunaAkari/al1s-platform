@@ -85,10 +85,28 @@ def test_invalid_commands_are_rejected(words):
         normalize_commands({"lens": words, "saucenao": [], "tracemoe": []})
 
 
-@pytest.mark.parametrize("word", ["/wf", "/wf4", "/GPT7", "/p2p", "/tag"])
+@pytest.mark.parametrize("word", ["/wf", "/wf4", "/GPT7", "/pp", "/ＰＰ１０", "/p2p", "/p2p10", "/tag"])
 def test_drawing_commands_cannot_be_reassigned(word):
     with pytest.raises(ValueError, match="image_search_command_conflict"):
         normalize_commands({"lens": [word], "saucenao": [], "tracemoe": []})
+
+
+@pytest.mark.parametrize(("word", "number"), [
+    ("/pp", None), ("/pp10", 10), ("／ＰＰ１０", 10), ("/p2p", None), ("/p2p10", 10),
+])
+def test_qq_dispatch_and_edit_parser_agree(word, number):
+    from al1s.bot_drawing.commands import parse_drawing_event
+    from al1s.meme_workshop.qq_worker import _is_drawing_command
+
+    message = event(word + " 调亮背景")
+    message["message"][1] = {"type": "reply", "data": {"id": "7"}}
+    assert _is_drawing_command(message)
+    result = parse_drawing_event(message, "111111")
+    assert (result.operation, result.workflow_number, result.prompt, result.reference_message_id) == (
+        "p2p", number, "调亮背景", "7")
+    message["message"][0]["data"]["text"] = word + "x 调亮背景"
+    assert not _is_drawing_command(message)
+    assert parse_drawing_event(message, "111111") is None
 
 
 def test_event_uses_exact_normalized_command_and_preserves_source_checks():
