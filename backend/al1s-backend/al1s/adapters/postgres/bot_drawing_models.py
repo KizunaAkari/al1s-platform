@@ -196,6 +196,15 @@ class BotDrawingRevisionRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
 
 
+class BotDrawingLoraTriggerRow(Base):
+    __tablename__ = "bot_drawing_lora_triggers"
+    __table_args__ = (CheckConstraint("row_version > 0", name="ck_drawing_lora_trigger_version"),)
+    service_id: Mapped[UUID] = mapped_column(ForeignKey("bot_drawing_settings.service_id", ondelete="CASCADE"), primary_key=True)
+    lora_name: Mapped[str] = mapped_column(String(512), primary_key=True)
+    words: Mapped[str] = mapped_column(String(512), nullable=False)
+    row_version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class BotDrawingLoraRouteRow(Base):
     __tablename__ = "bot_drawing_lora_routes"
     __table_args__ = (

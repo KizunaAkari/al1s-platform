@@ -109,6 +109,77 @@ def test_qq_dispatch_and_edit_parser_agree(word, number):
     assert parse_drawing_event(message, "111111") is None
 
 
+@pytest.mark.parametrize("prefix", ["@YY ", " @YY\u2005", "＠ＹＹ\u3000", "@YY\u00a0", "@YY\u200b"])
+def test_copied_yy_addresses_online_drawing_without_changing_the_prompt(prefix):
+    from al1s.bot_drawing.commands import parse_drawing_event
+    from al1s.meme_workshop.qq_worker import _is_drawing_command
+
+    request = event("")
+    prompt = "保留＠ＹＹ 字样，蓝色／红色"
+    request["message"] = [{"type": "reply", "data": {"id": "75"}},
+                          {"type": "text", "data": {"text": prefix}},
+                          {"type": "text", "data": {"text": "／ＧＰＴ２ " + prompt}}]
+    assert _is_drawing_command(request)
+    cmd = parse_drawing_event(request, "111111")
+    assert (cmd.operation, cmd.workflow_number, cmd.prompt, cmd.reference_message_id) == ("online_draw", 2, prompt, "75")
+    assert not cmd.mentioned
+
+
+@pytest.mark.parametrize("text", ["@别人 /gpt2 图", "@YY同学 /gpt2 图", "示例：@YY /gpt2 图",
+                                  "@YY /gpt2x 图", "@YY /tag", "@YY 普通聊天"])
+def test_non_addressed_text_does_not_start_drawing(text):
+    from al1s.bot_drawing.commands import parse_drawing_event
+    from al1s.meme_workshop.qq_worker import _is_drawing_command
+
+    request = event(text)
+    request["message"] = request["message"][:1]
+    assert not _is_drawing_command(request)
+    assert parse_drawing_event(request, "111111") is None
+
+
+def test_copied_yy_gpt2_reaches_online_admission_once_and_keeps_group_permissions():
+    from al1s.bot_drawing.service import DrawingService
+    from al1s.meme_workshop.qq_worker import QqWorker
+
+    repo = Mock()
+    row = SimpleNamespace(service_id=uuid4(), event_url="ws://fixture")
+    repo.get_settings.return_value = {"enabled": True, "applied_version": 1, "row_version": 1,
+                                      "event_ws_url": row.event_url}
+    repo.allowed.side_effect = [True, False]
+    repo.find_source.return_value = repo.find_control.return_value = None
+    drawing = DrawingService(repo, None, None, None, SimpleNamespace(wake=lambda: None))
+    worker = QqWorker(None, None, drawing_adapter=drawing)
+    req = event("@YY /gpt2 画一把蓝伞")
+    req["message"] = req["message"][:1]
+    client = Client()
+    asyncio.run(worker.handle_event(row, client, req))
+    asyncio.run(worker.handle_event(row, client, {**req, "message_id": 2}))
+    assert repo.allowed.call_count == 2
+    repo.admit_online.assert_called_once()
+    receipt = repo.admit_online.call_args.kwargs
+    assert receipt["preset_number"] == 2 and receipt["positive"] == "画一把蓝伞"
+    assert receipt["source"].target_id == "333333" and receipt["source"].message_id == "1"
+    assert not client.sent
+
+
+def test_copied_yy_does_not_replace_real_mentions_or_change_private_message_parsing():
+    from al1s.bot_drawing.commands import parse_drawing_event
+    from al1s.meme_workshop.qq_worker import _is_drawing_command
+
+    req = event("@YY /gpt2")
+    req["message"] = req["message"][:1]
+    assert _is_drawing_command(req)
+    assert parse_drawing_event(req, "111111").prompt == ""
+    private = {**req, "message_type": "private"}
+    assert not _is_drawing_command(private)
+    assert parse_drawing_event(private, "111111") is None
+    req["message"] = [{"type": "at", "data": {"qq": "111111"}},
+                      {"type": "text", "data": {"text": " /gpt 图里的 @YY"}}]
+    cmd = parse_drawing_event(req, "111111")
+    assert _is_drawing_command(req) and cmd.mentioned
+    assert cmd.workflow_number is None and cmd.prompt == "图里的 @YY"
+
+
 def test_event_uses_exact_normalized_command_and_preserves_source_checks():
     parsed = module.parse_event(event("／ＦＩＮＤ"), {"/find"})
     assert parsed is not None and parsed[-1] == "/find"

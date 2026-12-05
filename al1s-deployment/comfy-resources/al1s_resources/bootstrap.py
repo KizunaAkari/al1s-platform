@@ -5,6 +5,7 @@ from .cache import OwnedCache
 from .guard import JobContext, install_executor_guard, install_memory_guard
 from .inspection import AssetHashCache, inspect_assets, inspect_dependencies
 from .nodes import build_nodes
+from .pose_nodes import build_pose_nodes
 from .registry import ResourceRegistry
 from .routes import build_handlers, install_routes
 from .safety import check_files
@@ -13,7 +14,8 @@ from .scheduler import ReleaseScheduler, install_queue_hook
 _REQUIRED = {"CheckpointLoaderSimple", "LoraLoader", "CLIPSetLastLayer", "UpscaleModelLoader",
              "ImageReceiver", "SaveImage", "WD14Tagger|pysssss", "AILab_QwenVL_Advanced", "ShowText|pysssss"}
 _WRAPPERS = {"AL1SCheckpointLoader", "AL1SLoraLoader", "AL1SCLIPSetLastLayer", "AL1SUpscaleModelLoader",
-             "AL1SImageReceiver", "AL1SSaveImage", "AL1SWD14Tagger", "AL1SQwenVLAdvanced", "AL1SInvalidRequest"}
+             "AL1SImageReceiver", "AL1SSaveImage", "AL1SWD14Tagger", "AL1SQwenVLAdvanced", "AL1SInvalidRequest",
+             "AL1SRegionCrop", "AL1SRegionStitch", "AL1SManagedRegionCrop", "AL1SManagedRegionStitch"}
 
 
 def prepare_extension(server, nodes, execution, memory, folder_paths, root, token, *, web, preflight=check_files):
@@ -57,6 +59,8 @@ def prepare_extension(server, nodes, execution, memory, folder_paths, root, toke
             inspect_callback(sorted(_REQUIRED), [])
             wrappers = build_nodes(registry, nodes.NODE_CLASS_MAPPINGS,
                                    current_job=context.current, folder_paths=folder_paths, verify_asset=verify_asset)
+            wrappers.update(build_pose_nodes(registry, nodes.NODE_CLASS_MAPPINGS,
+                current_job=context.current, folder_paths=folder_paths, verify_asset=verify_asset))
             if not _WRAPPERS <= set(wrappers) or set(wrappers) & set(nodes.NODE_CLASS_MAPPINGS):
                 raise ValueError("resource_node_conflict")
             with queue.mutex:

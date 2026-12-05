@@ -2,6 +2,8 @@ import hashlib
 import json
 import threading
 
+from .safety import MAX_IMAGE_DATA
+
 
 class JobContext:
     def __init__(self):
@@ -30,7 +32,7 @@ def install_executor_guard(execution, registry, cache, context):
                 encoded = json.dumps(prompt, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":"), allow_nan=False).encode()
                 digest = hashlib.sha256(encoded).hexdigest()
-                valid = (len(encoded) <= 12 * 1024 * 1024 + 256 * 1024
+                valid = (len(encoded) <= MAX_IMAGE_DATA + 256 * 1024
                          and record["state"] == "started" and record["execution_hash"] == digest
                          and isinstance(extra_data, dict) and extra_data.get("client_id") == record["owner"])
             except (TypeError, ValueError, UnicodeError):

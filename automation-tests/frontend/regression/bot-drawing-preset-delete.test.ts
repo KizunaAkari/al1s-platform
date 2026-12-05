@@ -1,5 +1,6 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ElMessageBox } from 'element-plus'
 import AiDrawingSettings from '@product/modules/bots/drawing/AiDrawingSettings.vue'
 import AiDrawingOnlinePresetEditor from '@product/modules/bots/drawing/AiDrawingOnlinePresetEditor.vue'
 import AiDrawingPresetEditor from '@product/modules/bots/drawing/AiDrawingPresetEditor.vue'
@@ -48,6 +49,50 @@ it('keeps the reusable content container and native fieldset behavior', () => {
   expect((wrapper.element as HTMLFieldSetElement).disabled).toBe(true)
   expect(wrapper.classes()).toContain('bot-section-content')
   expect(wrapper.get('button').text()).toBe('保存')
+})
+
+it.each([0, 1, 2])('cleans only selected drawing history in bounded batches (uncertain batch: %s)', async failingBatch => {
+  const rows = Array.from({ length: 54 }, (_, i) => ({ id: 'row-' + (i + 1), origin: 'qq', operation: 'draw',
+    generation_status: 'succeeded', cleanup_status: 'done', send_status: 'sent', deletion_state: 'visible' }))
+  api.fetchDrawingTasks.mockImplementation(async (_id, view) => ({ items: view === 'history' ? rows : [] }))
+  const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm')
+  let batch = 0
+  api.deleteDrawingTasks.mockImplementation(async (_id, ids) => {
+    if (++batch === failingBatch) throw new Error('unknown')
+    return { deleted: ids, pending: [] }
+  })
+  const wrapper = mount(AiDrawingSettings, { props: { serviceId: 'service', active: false },
+    global: { stubs: { ElPopover: { template: '<span><slot name="reference" /></span>' },
+      ElDialog: { props: ['modelValue'], template: '<aside v-if="modelValue"><slot /><slot name="footer" /></aside>' } } } })
+  await flushPromises()
+  await wrapper.get('[data-drawing-tab="tasks"]').trigger('click')
+  await wrapper.get('.drawing-cleanup-trigger').trigger('click')
+  const dialog = wrapper.get('aside')
+  const button = (name: string) => dialog.findAll('button').find(item => item.text().includes(name))!
+  await button('全选已加载').trigger('click')
+  expect(button('删除选中').text()).toContain('54')
+  await button('清空选择').trigger('click')
+  await dialog.get('input[placeholder]').setValue('3-10、15')
+  await button('仅选范围').trigger('click')
+  expect(button('删除选中').text()).toContain('9')
+  await dialog.get('input[placeholder]').setValue('0-99')
+  await button('仅选范围').trigger('click')
+  expect(dialog.get('[role="alert"]').text()).toContain('序号')
+  expect(button('删除选中').text()).toContain('9')
+  await button('全选已加载').trigger('click')
+  await dialog.findAll('input[type="checkbox"]')[1]!.setValue(false)
+  expect(api.deleteDrawingTasks).not.toHaveBeenCalled()
+  await button('删除选中').trigger('click')
+  await flushPromises()
+  expect(confirm).toHaveBeenCalledOnce()
+  const ids = rows.filter(r => r.id !== 'row-2').map(r => r.id)
+  expect(api.deleteDrawingTasks.mock.calls.map(call => call[1])).toEqual(failingBatch === 1 ? [ids.slice(0, 50)] : [ids.slice(0, 50), ids.slice(50)])
+  if (failingBatch) {
+    expect(dialog.get('[role="alert"]').text()).toContain('后续批次未提交')
+    expect(button('删除选中').text()).toContain(failingBatch === 1 ? '53' : '3')
+  } else {
+    expect(api.deleteDrawingTasks.mock.calls[0]![2]).not.toBe(api.deleteDrawingTasks.mock.calls[1]![2])
+  }
 })
 
 it('pairs each stage with its own prompt and keeps unavailable results separate', async () => {
@@ -105,7 +150,7 @@ it('edits only the sampler fed by the re-encoded image and saves its denoise as 
     row_version: 2, aliases: {}, graph, bindings: { positive: binding('edit', 'prompt'), negative: binding('edit', 'negative_prompt'),
       image: binding('load', 'image'), output: { node_id: 'save' }, positive_prefix: '', negative_prefix: '',
       secondary_positive: binding('pos', 'text'), secondary_negative: binding('neg', 'text') } })
-  api.fetchDrawingLoras.mockResolvedValueOnce([])
+  api.fetchDrawingLoras.mockResolvedValueOnce({ items: [], trigger_words: {} })
   const wrapper = mount(AiDrawingPresetEditor, { props: { serviceId: 'service', presetId: 'chain', open: true,
     promptModels: [{ id: 'provider', name: 'Terra', model_id: 'fixture', row_version: 1, revision: 1,
       adapter_kind: 'openai_compatible', base_url: '', network_mode: 'direct', secret_configured: true }] } })
@@ -159,6 +204,71 @@ it('accepts an explicit number when creating a preset in either engine', async (
   expect(api.saveDrawingOnlinePreset).toHaveBeenCalledWith('service', null, expect.objectContaining({
     name: '精细出图', number: 7,
   }), 0, expect.any(String))
+})
+
+it.each([true, false])('round-trips an optional second-stage LoRA (fixed style: %s)', async withStyle => {
+  const base = withStyle ? 'style' : 'ckpt'
+  const graph = {
+    ckpt: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'fixture' } },
+    ...(withStyle ? { style: { class_type: 'LoraLoader', inputs: { model: ['ckpt', 0], clip: ['ckpt', 1],
+      lora_name: 'style.safetensors', strength_model: 0.25, strength_clip: 0.25 } } } : {}),
+    skip: { class_type: 'CLIPSetLastLayer', inputs: { clip: [base, 1], stop_at_clip_layer: -2 } },
+    first: { class_type: 'KSampler', inputs: { latent_image: ['edit', 2], denoise: 1 } },
+    edit: { class_type: 'TextEncodeQwenImage21', inputs: { prompt: '', negative_prompt: '' } },
+    refine: { class_type: 'KSampler', inputs: { model: [base, 0], positive: ['pos', 0], negative: ['neg', 0], latent_image: ['encoded', 0], denoise: 0.3 } },
+    pos: { class_type: 'CLIPTextEncode', inputs: { text: '', clip: ['skip', 0] } },
+    neg: { class_type: 'CLIPTextEncode', inputs: { text: '', clip: ['skip', 0] } },
+    encoded: { class_type: 'VAEEncode', inputs: { vae: ['ckpt', 2] } },
+    load: { class_type: 'LoadImage', inputs: { image: 'test.png' } }, save: { class_type: 'SaveImage', inputs: {} },
+  }
+  const port = (node_id: string, input_name: string) => ({ node_id, input_name })
+  const preset = { name: 'chain', number: 11, row_version: 2, enabled: true, kind: 'image_edit', graph,
+    aliases: withStyle ? { style: 'style.safetensors' } : {}, bindings: { positive: port('edit', 'prompt'),
+      negative: port('edit', 'negative_prompt'), image: port('load', 'image'), output: { node_id: 'save' },
+      positive_prefix: '', negative_prefix: '', secondary_positive: port('pos', 'text'), secondary_negative: port('neg', 'text') } }
+  api.fetchDrawingPreset.mockResolvedValueOnce(preset)
+  api.fetchDrawingLoras.mockResolvedValue({items: ['style.safetensors', 'a.safetensors', 'b.safetensors'],
+    trigger_words: { 'a.safetensors': {words: 'scarf', version: 1}, 'b.safetensors': {words: 'ribbon', version: 2} }})
+  const props = { serviceId: 'service', presetId: 'chain', open: true }
+  const wrapper = mount(AiDrawingPresetEditor, { props })
+  await flushPromises()
+  const select = wrapper.get<HTMLSelectElement>('[data-field="refinement-lora"]')
+  expect(select.element.value).toBe('')
+  await select.setValue('a.safetensors')
+  const input = wrapper.get<HTMLInputElement>('[data-field="refinement-lora-triggers"]')
+  expect(input.element.value).toBe('scarf')
+  await input.setValue('blue scarf')
+  await select.setValue('b.safetensors')
+  expect(input.element.value).toBe('ribbon')
+  await input.setValue('')
+  await select.setValue('a.safetensors')
+  expect(input.element.value).toBe('blue scarf')
+  await select.setValue('b.safetensors')
+  await wrapper.get('[data-action="save-preset"]').trigger('click')
+  await flushPromises()
+  const draft = api.saveDrawingPreset.mock.calls[0]![2]
+  expect(draft.lora_trigger_edits).toEqual([{file:'a.safetensors',words:'blue scarf',expected_version:1},
+    {file:'b.safetensors',words:'',expected_version:2}])
+  const id = draft.graph.refine.inputs.model[0]
+  expect(draft.graph).toEqual({ ...graph,
+    [id]: { class_type: 'LoraLoader', inputs: { model: [base, 0], clip: ['skip', 0], lora_name: 'b.safetensors',
+      strength_model: 0.7, strength_clip: 0.7 } },
+    refine: { ...graph.refine, inputs: { ...graph.refine.inputs, model: [id, 0] } },
+    pos: { ...graph.pos, inputs: { ...graph.pos.inputs, clip: [id, 1] } },
+    neg: { ...graph.neg, inputs: { ...graph.neg.inputs, clip: [id, 1] } },
+  })
+  api.fetchDrawingPreset.mockResolvedValueOnce({ ...preset, graph: draft.graph, aliases: { ...preset.aliases, temp: 'b.safetensors' } })
+  api.fetchDrawingLoras.mockResolvedValueOnce({ items: [], trigger_words: {} })
+  const reopened = mount(AiDrawingPresetEditor, { props })
+  await flushPromises()
+  const saved = reopened.get<HTMLSelectElement>('[data-field="refinement-lora"]')
+  expect(saved.element.value).toBe('b.safetensors')
+  await saved.setValue('')
+  await reopened.get('[data-action="save-preset"]').trigger('click')
+  await flushPromises()
+  expect(api.saveDrawingPreset.mock.calls[1]![2]).toMatchObject({ graph, aliases: preset.aliases })
+  expect(api.saveDrawingPreset.mock.calls[1]![2].graph).toEqual(graph)
+  expect(api.saveDrawingPreset.mock.calls[1]![2].aliases).toEqual(preset.aliases)
 })
 
 it('confirms deletion and retains unrelated unsaved settings and group choices', async () => {

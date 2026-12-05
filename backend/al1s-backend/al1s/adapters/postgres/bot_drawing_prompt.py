@@ -6,11 +6,13 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, delete, exists, func, or_, select
 
 from al1s.adapters.postgres.bot_drawing_models import (
+    BotDrawingLoraTriggerRow,
     BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow, BotDrawingRevisionRow, BotDrawingSettingsRow, BotDrawingTaskRow,
 )
 from al1s.adapters.postgres.meme_base import fingerprint
 from al1s.adapters.postgres.notification_models import EncryptedSecretRow
 from al1s.bot_ai.drawing_inference import split_stage_prompt
+from al1s.bot_drawing.workflow import active_refinement_lora
 from al1s.bot_ai.settings import ADAPTERS
 from al1s.meme_workshop.contracts import CommandSource
 
@@ -84,6 +86,11 @@ class DrawingPromptRepository:
                 model = f"{profile.name} · {version.model_id}"
             task.stage_prompts[stage] = {"input": value, "model": model,
                                          "positive": None if model else value, "negative": ""}
+        filename = active_refinement_lora(revision.execution_template, revision.bindings)
+        if filename:
+            pref = session.get(BotDrawingLoraTriggerRow, (task.service_id, filename))
+            if pref and pref.words:
+                task.stage_prompts["refine"]["trigger_words"] = pref.words
         task.wish_text = text if selections else None
         task.positive, task.prompt_workflow_name = text, workflow_name
         task.intent_mode = "wish" if selections else "direct"

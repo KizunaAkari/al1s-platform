@@ -43,7 +43,7 @@ def test_fresh_database_reaches_drawing_head(monkeypatch):
     engine, config = isolated_database(monkeypatch, "AL1S_DRAWING_FRESH_DATABASE_URL", "al1s_drawing_fresh_test")
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261203_0089"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "20261204_0090"
         assert connection.scalar(text("SELECT count(*) FROM bot_drawing_presets")) == 0
     engine.dispose()
 
@@ -135,6 +135,9 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
         route_test = connection.begin_nested()
         verify_stage_prompt_routes(isolated_sessions, cipher, service, workflow, dependencies)
         route_test.rollback()
+        trigger_test = connection.begin_nested()
+        verify_file_triggers(isolated_sessions, cipher, service, peer, workflow, dependencies)
+        trigger_test.rollback()
         verify_numbered_commands(isolated_sessions, cipher, service, local, online)
         transaction.rollback()
     assert {item["id"] for item in repo.list_presets(service)} == {str(local), str(online)}
@@ -234,6 +237,52 @@ def test_upgrade_delete_and_preserve_accepted_tasks(monkeypatch):
     with pytest.raises(RuntimeError, match="drawing_deleted_presets_require_forward_recovery"):
         command.downgrade(config, "20261117_0085")
     engine.dispose()
+
+
+def verify_file_triggers(sessions, cipher, service, peer, original, dependencies):
+    from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+    from al1s.bot_drawing.contracts import LoraTriggerEdit, PortBinding
+    from al1s.bot_drawing.workflow import _hash, _snapshot, workflow_prompts
+    repo = BotDrawingRepository(sessions, cipher=cipher)
+    slot, file = "al1s_refine_lora", "fixture.safetensors"
+    pos = PortBinding(node_id="pos", input_name="text")
+    neg = PortBinding(node_id="neg", input_name="text")
+    bindings = original.bindings.model_copy(update=dict(positive=pos, negative=neg, secondary_positive=pos,
+        secondary_negative=neg, secondary_positive_prefix="quality"))
+    graph = {slot: {"class_type": "LoraLoader", "inputs": {"lora_name": file, "strength_model": 0.7, "strength_clip": 0.7}},
+        **{n: {"class_type": "CLIPTextEncode", "inputs": {"clip": [slot, 1]}} for n in ("pos", "neg")},
+        "sample": {"class_type": "KSampler", "inputs": {"model": [slot, 0], "positive": ["pos", 0], "negative": ["neg", 0]}}}
+    wf = replace(original, kind="image_edit", graph=graph, source_graph=graph, graph_hash=_hash(graph),
+        execution_template_hash=_hash(graph), bindings=bindings, source_bindings=bindings)
+    wf = replace(wf, snapshot_hash=_hash(_snapshot(wf), limit=3 * 256 * 1024))
+    write = dict(enabled=True, preset_id=None, expected_version=0, operation_id="triggers-new", number=14,
+        lora_trigger_edits=[LoraTriggerEdit(file=file, words="soft_light， ribbon", expected_version=0)])
+    preset = repo.save_preset(service, "fixture chain", wf, {}, **write)
+    assert repo.save_preset(service, "fixture chain", wf, {}, **write) == preset
+    assert repo.lora_trigger_words(peer, [file]) == {}
+    assert repo.lora_trigger_words(service, [file])[file] == {"words": "soft_light, ribbon", "version": 1}
+    checked = {**dependencies, "nodes": [{"name": k, "sha256": "b"*64} for k in sorted({n["class_type"] for n in graph.values()})]}
+    assert repo.record_check(service, preset.id, preset.revision, preset.row_version, checked) == "ready"
+    def admit(version):
+        tid = uuid4()
+        repo.admit_preview(service, preset.id, "fixture", task_id=tid, positive="保持背景/2Soft Light",
+            negative="blur", seed=1, mode="r18", expected_version=version, operation_id=str(tid),
+            input_reference=f"al1s-drawing/{tid}/input.png", input_bytes=50, input_sha256="a"*64)
+        return tid
+    first = admit(preset.row_version)
+    update = dict(enabled=True, preset_id=preset.id, expected_version=preset.row_version, operation_id="triggers-edit")
+    with pytest.raises(ValueError, match="drawing_lora_trigger_conflict"):
+        repo.save_preset(service, "fixture chain", wf, {}, **update,
+            lora_trigger_edits=[LoraTriggerEdit(file=file, words="wrong", expected_version=0)])
+    saved = repo.save_preset(service, "fixture chain", wf, {}, **update,
+        lora_trigger_edits=[LoraTriggerEdit(file=file, words="", expected_version=1)])
+    assert saved.revision == preset.revision
+    second = admit(saved.row_version)
+    for tid, expected in [(first, "quality\nSoft Light\nribbon"), (second, "quality\nSoft Light")]:
+        task = repo.task_for_worker(tid)
+        assert task["stage_prompts"]["refine"]["positive"] == "Soft Light"
+        stages = workflow_prompts(bindings, task["positive"], task["negative"], stage_prompts=task["stage_prompts"])["stages"]
+        assert stages == [{"positive": "保持背景", "negative": "blur"}, {"positive": expected, "negative": "blur"}]
 
 
 def verify_stage_prompt_routes(sessions, cipher, service, original, dependencies):
@@ -451,3 +500,86 @@ def verify_numbered_commands(sessions, cipher, service, local, online):
     for i, (cmd, expected) in enumerate([("/gpt", seven), ("/gpt7", seven),
                                           ("/gpt1", online), ("/wf1", local)], start=20):
         send(i, cmd, expected)
+
+def test_stage_result_survives_row_lock_without_recalling_provider(monkeypatch):
+    from threading import Event
+    from unittest.mock import AsyncMock
+    from al1s.adapters.postgres.bot_models import BotServiceRow
+    from al1s.adapters.postgres.bot_drawing_models import (
+        BotDrawingTaskRow, BotDrawingPresetRow, BotDrawingRevisionRow, BotDrawingSettingsRow,
+        BotDrawingPromptProfileRow, BotDrawingPromptRevisionRow, BotDrawingScopeRow)
+    from al1s.adapters.postgres.bot_drawing_repository import BotDrawingRepository
+    from al1s.bot_drawing.runner import DrawingTaskRunner
+
+    fixture, config = isolated_database(monkeypatch, "AL1S_DRAWING_LOCK_DATABASE_URL", "al1s_drawing_lock_test")
+    command.upgrade(config, "head")
+    engine = create_engine(fixture.url, connect_args={"options": "-c lock_timeout=100ms"})
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    repo = BotDrawingRepository(sessions)
+    service, preset, profile = uuid4(), uuid4(), uuid4()
+    with sessions.begin() as s:
+        s.add(BotServiceRow(id=service, kind="onebot_gateway", name="lock-fixture", enabled=True, row_version=1))
+        s.flush()
+        s.add(BotDrawingSettingsRow(service_id=service, enabled=True, row_version=1, applied_version=1))
+        s.add(BotDrawingPresetRow(id=preset, service_id=service, number=12, name="test", normalized_name="test",
+                                  kind="image_edit", engine="comfy", enabled=True, current_revision=1, row_version=1))
+        s.flush()
+        s.add(BotDrawingScopeRow(service_id=service, group_id="123"))
+        s.add(BotDrawingPromptProfileRow(id=profile, service_id=service, name="test", normalized_name="test",
+                                         current_revision=1, row_version=1))
+        s.add(BotDrawingRevisionRow(service_id=service, preset_id=preset, revision=1, manifest=[],
+                                    snapshot_hash="a" * 64, adapter_version="fixture", validation_state="ready"))
+        s.flush()
+        s.add(BotDrawingPromptRevisionRow(service_id=service, profile_id=profile, revision=1, model_id="mock",
+                                          adapter_kind="fixture"))
+
+    async def exercise(release_after):
+        tid = uuid4()
+        with sessions.begin() as s:
+            s.add(BotDrawingTaskRow(id=tid, service_id=service, operation="draw", origin="qq", scope_kind="qq_group",
+                target_id="123", sender_id="456", bot_self_id="99", source_message_id=str(release_after),
+                preset_id=preset, preset_revision=1, prompt_profile_id=profile, prompt_profile_revision=1,
+                dependency_signature="fixture", endpoint_key="fixture", prompt_id=uuid4(), wish_text="fixture",
+                prompt_status="waiting", prompt_workflow_name="fixture", generation_status="queued",
+                stage_prompts={"edit": {"positive": "already saved"}, "refine": {"input": "blue", "model": "mock",
+                    "positive": None, "negative": ""}}))
+        release = Event()
+        conflicts = []
+        def on_error(ctx):
+            if getattr(ctx.original_exception, "sqlstate", None) == "55P03":
+                conflicts.append(True)
+                if len(conflicts) >= release_after:
+                    release.set()
+        event.listen(engine, "handle_error", on_error)
+        with engine.connect() as holder:
+            async def generate(*args, **kwargs):
+                holder.execute(select(BotDrawingTaskRow.id).where(BotDrawingTaskRow.id == tid).with_for_update())
+                return "blue coat", "", {"positive": "blue coat", "negative": ""}
+            model = SimpleNamespace(expand_drawing=AsyncMock(side_effect=generate))
+            runner = SimpleNamespace(repository=repo, prompt_model=model, _fail_unsubmitted=AsyncMock())
+            work = asyncio.create_task(DrawingTaskRunner._expand_prompt(runner, tid))
+            try:
+                observed = await asyncio.to_thread(release.wait, 7)
+                holder.rollback()
+                await asyncio.wait_for(work, timeout=6)
+                assert observed
+            finally:
+                holder.rollback()
+                event.remove(engine, "handle_error", on_error)
+            assert model.expand_drawing.await_count == 1
+            runner._fail_unsubmitted.assert_not_awaited()
+        row = repo.task_for_worker(tid)
+        assert row["stage_prompts"]["edit"]["positive"] == "already saved"
+        assert not row["prompt_transport_started"]
+        if release_after == 1:
+            assert row["prompt_status"] == "ready" and row["stage_prompts"]["refine"]["positive"] == "blue coat"
+        else:
+            assert row["error_code"] == "drawing_prompt_save_busy"
+            assert (row["generation_status"], row["cleanup_status"], row["send_status"], row["reply_kind"]) == (
+                "failed", "done", "ready", "failure_notice")
+    try:
+        asyncio.run(exercise(1))
+        asyncio.run(exercise(4))
+    finally:
+        engine.dispose()
+        fixture.dispose()

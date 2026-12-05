@@ -10,7 +10,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from al1s.bot_drawing.contracts import InputBindings, PresetDraft, StagePromptRoutes
+from al1s.bot_drawing.contracts import InputBindings, LoraTriggerEdit, PresetDraft, StagePromptRoutes
+from al1s.bot_drawing.media import MAX_BYTES
 from al1s.bot_ai.settings import ADAPTERS, AiProviderWrite
 
 router = APIRouter(prefix="/bots/ai/drawing/{service_id}")
@@ -53,6 +54,7 @@ class PresetWrite(BaseModel):
     graph: dict
     bindings: InputBindings
     prompt_routes: StagePromptRoutes | None = None
+    lora_trigger_edits: list[LoraTriggerEdit] = Field(default_factory=list, max_length=100)
     aliases: dict[str, str] = Field(default_factory=dict, max_length=100)
     enabled: bool = False
 
@@ -119,14 +121,14 @@ async def _read(request: Request, model):
 async def _preview_form(request: Request) -> dict:
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > 9 * 1024 * 1024:
+        if len(body) + len(chunk) > MAX_BYTES + 1024 * 1024:
             raise HTTPException(413, "试运行请求超过大小限制。")
         body.extend(chunk)
     async def stream():
         yield bytes(body)
     try:
         form = await MultiPartParser(request.headers, stream(), max_files=1, max_fields=3,
-                                     max_part_size=8 * 1024 * 1024).parse()
+                                     max_part_size=MAX_BYTES).parse()
     except (MultiPartException, ValueError, AssertionError):
         raise HTTPException(422, "试运行参数无效。") from None
     try:
@@ -139,9 +141,9 @@ async def _preview_form(request: Request) -> dict:
                 or len(positive) + len(negative) > 2000 or mode not in {"green", "r18"}
                 or upload is not None and not isinstance(upload, UploadFile)):
             raise HTTPException(422, "试运行参数无效。")
-        image = await upload.read(8 * 1024 * 1024 + 1) if upload is not None else None
-        if image is not None and (not image or len(image) > 8 * 1024 * 1024):
-            raise HTTPException(413, "参考图超过 8 MiB 或为空。")
+        image = await upload.read(MAX_BYTES + 1) if upload is not None else None
+        if image is not None and (not image or len(image) > MAX_BYTES):
+            raise HTTPException(413, "参考图超过 16 MiB 或为空。")
         return {"positive": positive, "negative": negative, "mode": mode, "image": image}
     finally:
         await form.close()
@@ -158,7 +160,7 @@ def _error(error: Exception) -> HTTPException:
     if code == "drawing_legacy_warm_unsupported":
         return HTTPException(409, "无限常驻已停用，请刷新页面使用空闲 60 秒自动释放。")
     if code in {"drawing_settings_conflict", "drawing_group_mode_conflict", "drawing_preset_conflict",
-                "drawing_dependency_changed", "drawing_send_retry_invalid", "drawing_prompt_conflict",
+                "drawing_dependency_changed", "drawing_send_retry_invalid", "drawing_prompt_conflict", "drawing_lora_trigger_conflict",
                 "drawing_prompt_name_duplicate", "drawing_preset_number_duplicate",
                 "drawing_task_busy", "idempotency_conflict"}:
         return HTTPException(409, code)
@@ -337,6 +339,7 @@ async def _save_preset(service_id, preset_id, request, if_match, operation):
             enabled=data.enabled, preset_id=preset_id, expected_version=_version(if_match),
             operation_id=operation,
             **({"prompt_routes": data.prompt_routes} if data.prompt_routes is not None else {}),
+            **({"lora_trigger_edits": data.lora_trigger_edits} if data.lora_trigger_edits else {}),
             **({"number": data.number} if data.number is not None else {}))
     except (ValueError, httpx.HTTPError, OSError, TimeoutError) as error:
         raise _error(error) from error

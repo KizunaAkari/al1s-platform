@@ -8,11 +8,14 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import PurePosixPath
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import httpx
+from PIL import Image
+from sqlalchemy.exc import DBAPIError
 from websockets.asyncio.client import connect
 
 from al1s.adapters.postgres.meme_base import fingerprint
@@ -23,9 +26,43 @@ from al1s.meme_workshop.contracts import CommandSource
 from .capabilities import compatible_inspection
 from .moderation import AuditDecision, MODEL_REVISION, POLICY_VERSION
 from .prompt_model import QWEN_EDIT_GUIDANCE, local_prompt_guidance
-from .media import _image_format
+from .media import MAX_BYTES, MAX_IMAGE_DATA, MAX_PIXELS, _image_format
 from .tagger import extract_tags, tag_workflow
 from .workflow import instantiate_workflow, managed_graph, workflow_prompts
+
+
+def _drawing_event(task_id, component, event, *, warning=True, **fields):
+    def safe(value):
+        if value is None or type(value) in {int, bool}:
+            return value
+        text = str(value)
+        return text if re.fullmatch(r"[A-Za-z0-9_.:/-]{1,160}", text) else "unknown"
+
+    record = {"event": event, "level": "warning" if warning else "info", "task_id": safe(task_id),
+              "component": component, **{key: safe(value) for key, value in fields.items()}}
+    logging.getLogger(__name__).log(logging.WARNING if warning else logging.INFO,
+                                    json.dumps(record, separators=(",", ":")))
+
+
+async def _save_stage_prompt(repository, task_id, stage, profile, revision, result):
+    for delay in (0, 0.25, 0.75):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await asyncio.to_thread(repository.finish_stage_prompt, task_id, stage, profile, revision, result)
+            return True
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) != "55P03":
+                raise
+    logging.getLogger(__name__).warning("drawing_prompt_save_busy task=%s stage=%s", task_id, stage)
+    # Keep ownership until the failure can be recorded; re-running the provider could charge twice.
+    while True:
+        try:
+            return await asyncio.to_thread(repository.fail_locked_stage_save, task_id, stage)
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) != "55P03":
+                raise
+            await asyncio.sleep(1)
 
 
 def _online_output_format(task):
@@ -187,7 +224,9 @@ class DrawingTaskRunner:
             return "当前没有绘图任务。" if task_id is None else ""
         return "\n".join(lines)
 
-    async def _audit(self, body):
+    async def _audit(self, body, *, mode="green"):
+        if mode == "r18":
+            return AuditDecision("not_required", hashlib.sha256(body).hexdigest(), None, None)
         async with self._audit_lock:
             pending = getattr(self.auditor, "_pending", None)
             if pending is not None and not pending.done():
@@ -199,10 +238,24 @@ class DrawingTaskRunner:
                     pass
             return await self.auditor.audit(body)
 
+    async def _audit_output(self, task, body, version):
+        mode = await self._mode(task, denied_fallback="green")
+        if mode == "green":
+            version = await asyncio.to_thread(self.repository.set_stage, task["id"], "output_audit", expected_version=version)
+        decision = await self._audit(body, mode=mode)
+        mode = await self._mode(task, denied_fallback="green")
+        if mode == "green" and decision.status == "not_required":
+            version = await asyncio.to_thread(self.repository.set_stage, task["id"], "output_audit", expected_version=version)
+            decision = await self._audit(body)
+            mode = await self._mode(task, denied_fallback="green")
+        version = await asyncio.to_thread(self.repository.record_audit, task["id"], expected_version=version, decision=decision)
+        return version, "image" if mode == "r18" or decision.status == "allow" else "failure_notice"
+
     async def _watch_progress(self, task, endpoint, owner, graph, ready):
         address = urlsplit(endpoint)
         url = f"ws://{address.netloc}/ws?clientId={quote(owner, safe='')}"
         identity = str(task["id"])
+        last_warning = 0.0
         while True:
             try:
                 async with connect(url, proxy=None, open_timeout=3, close_timeout=1,
@@ -219,6 +272,18 @@ class DrawingTaskRunner:
                         if not isinstance(data, dict) or data.get("prompt_id") != str(task["prompt_id"]):
                             continue
                         kind, node = event.get("type"), data.get("node")
+                        if kind == "execution_error":
+                            failed_node = str(data.get("node_id", ""))
+                            exception_type = data.get("exception_type", "")
+                            if not isinstance(exception_type, str) or not re.fullmatch(
+                                r"[A-Za-z_][A-Za-z0-9_.]{0,100}(?:Error|Exception|Timeout|Interrupt)", exception_type
+                            ):
+                                exception_type = "unknown"
+                            _drawing_event(task["id"], "comfy", "drawing_comfy_node_failed",
+                                node_id=failed_node if failed_node in graph else "unknown",
+                                node_type=graph.get(failed_node, {}).get("class_type", "unknown"),
+                                exception=exception_type)
+                            continue
                         if kind not in {"executing", "progress"}:
                             continue
                         if node is None and kind == "executing":
@@ -238,7 +303,10 @@ class DrawingTaskRunner:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logging.getLogger(__name__).warning("drawing_progress_unavailable:%s", type(error).__name__)
+                now = time.monotonic()
+                if now - last_warning >= 30:
+                    _drawing_event(task["id"], "comfy", "drawing_progress_unavailable", exception=type(error).__name__)
+                    last_warning = now
             finally:
                 ready.set()
                 self._progress_data.pop(identity, None)
@@ -251,7 +319,7 @@ class DrawingTaskRunner:
         try:
             execution = execution or await self._build_execution(task)
         except Exception as error:
-            logging.getLogger(__name__).warning("drawing_progress_unavailable:%s", type(error).__name__)
+            _drawing_event(task_id, "comfy", "drawing_progress_unavailable", exception=type(error).__name__)
             return
         ready = asyncio.Event()
         labels = {node: {"class_type": (execution.node_labels or {}).get(node, value.get("class_type", ""))}
@@ -358,6 +426,8 @@ class DrawingTaskRunner:
         provider_body_started = False
         transport_started = False
         proxy_connect_failed = False
+        request_started = None
+        network_mode = "unknown"
         try:
             task = await asyncio.to_thread(self.repository.task_for_worker, task_id)
             output_format = _online_output_format(task)
@@ -397,6 +467,7 @@ class DrawingTaskRunner:
                 ext = PurePosixPath(task["input_reference"]).suffix.lstrip(".")
                 files = {"image": ("reference." + ext, body, "image/" + ext)}
             proxy = existing_https_proxy() if config["network_mode"] == "proxy" else None
+            network_mode = config["network_mode"]
             if not await asyncio.to_thread(self.repository.online_task_allowed, task_id):
                 raise ValueError("drawing_scope_denied")
             if not await asyncio.to_thread(self.repository.online_state, task_id, "submitting",
@@ -416,6 +487,7 @@ class DrawingTaskRunner:
             endpoint += "/images/edits" if files else "/images/generations"
             timeout = httpx.Timeout(300.0, connect=15.0, write=30.0)
             transport_started = True
+            request_started = time.monotonic()
             async with asyncio.timeout(300), httpx.AsyncClient(
                     proxy=proxy, trust_env=False, timeout=timeout, follow_redirects=False) as client:
                 kwargs = {"data": {key: str(value) for key, value in params.items()}, "files": files} if files else {"json": params}
@@ -425,19 +497,25 @@ class DrawingTaskRunner:
                         sent = await asyncio.to_thread(self.repository.online_state, task_id, "sent")
                     if not response.is_success:
                         code, details = await _online_error_response(response)
+                        _drawing_event(task_id, "online_api", "drawing_online_response_failed",
+                            http_status=response.status_code, code=code, network=network_mode, sent=sent,
+                            elapsed_ms=round((time.monotonic() - request_started) * 1000))
                         await asyncio.to_thread(self.repository.fail_online, task_id, code, "failed", details)
                         return
+                    _drawing_event(task_id, "online_api", "drawing_online_response_received", warning=False,
+                        http_status=response.status_code, network=network_mode, sent=sent,
+                        elapsed_ms=round((time.monotonic() - request_started) * 1000))
                     response.raise_for_status()
                     payload = bytearray()
                     async for chunk in response.aiter_bytes():
-                        if len(payload) + len(chunk) > 12 * 1024 * 1024:
+                        if len(payload) + len(chunk) > MAX_IMAGE_DATA + 256 * 1024:
                             raise ValueError("drawing_online_output_invalid")
                         payload.extend(chunk)
             transport_started = False
             data = json.loads(payload)
             images = data.get("data") if isinstance(data, dict) else None
             encoded = images[0].get("b64_json") if isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict) else None
-            if not isinstance(encoded, str) or len(encoded) > 12 * 1024 * 1024:
+            if not isinstance(encoded, str) or len(encoded) > MAX_IMAGE_DATA:
                 raise ValueError("drawing_online_output_invalid")
             body = base64.b64decode(encoded, validate=True)
             if output_format == "gif":
@@ -455,16 +533,15 @@ class DrawingTaskRunner:
             version = await asyncio.to_thread(self.repository.transition, task_id, "submitting", "succeeded",
                 expected_version=version, finished_at=datetime.now(UTC), output_reference=reference,
                 output_sha256=checksum, output_bytes=len(body))
-            version = await asyncio.to_thread(self.repository.set_stage, task_id, "output_audit", expected_version=version)
-            decision = await self._audit(body)
-            version = await asyncio.to_thread(self.repository.record_audit, task_id, expected_version=version, decision=decision)
-            mode = await self._mode(task, denied_fallback="green")
-            kind = "image" if mode == "r18" or decision.status == "allow" else "failure_notice"
+            version, kind = await self._audit_output(task, body, version)
             version = await asyncio.to_thread(self.repository.set_result_ready, task_id, expected_version=version, reply_kind=kind)
             await asyncio.to_thread(self.repository.mark_cleanup, task_id, expected_version=version, status="done")
         except asyncio.CancelledError:
             raise
-        except httpx.HTTPStatusError:
+        except httpx.HTTPStatusError as error:
+            _drawing_event(task_id, "online_api", "drawing_online_response_failed",
+                           http_status=error.response.status_code, code="drawing_online_rejected",
+                           network=network_mode, sent=sent)
             await asyncio.to_thread(self.repository.fail_online, task_id, "drawing_online_rejected", "failed")
         except (httpx.HTTPError, OSError, TimeoutError) as error:
             code = "drawing_online_unknown"
@@ -490,15 +567,20 @@ class DrawingTaskRunner:
                     code = "drawing_online_network_error"
                 logging.getLogger(__name__).warning("drawing_online_transport_failed task_id=%s code=%s exception=%s",
                                                     task_id, code, type(error).__name__)
+            _drawing_event(task_id, "online_api", "drawing_online_transport_failed", code=code,
+                           exception=type(error).__name__, network=network_mode, sent=sent,
+                           elapsed_ms=round((time.monotonic() - request_started) * 1000) if request_started else None)
             await asyncio.to_thread(self.repository.fail_online, task_id, code, "unknown")
         except (ValueError, TypeError, KeyError) as error:
             reason = str(error)
             code = ("drawing_online_proxy_unavailable" if reason in {"ai_proxy_unavailable", "ai_proxy_credentials_unsupported"} else
                     reason if reason in {"drawing_scope_denied", "drawing_media_full", "drawing_online_unconfigured",
                     "drawing_prompt_model_unconfigured", "drawing_online_output_invalid"} else "drawing_online_output_invalid")
+            _drawing_event(task_id, "online_api", "drawing_online_processing_failed", code=code,
+                           exception=type(error).__name__, network=network_mode, sent=sent)
             await asyncio.to_thread(self.repository.fail_online, task_id, code, "failed")
         except Exception as error:
-            logging.getLogger(__name__).warning("drawing_online_execution_failed:%s", type(error).__name__)
+            _drawing_event(task_id, "online_api", "drawing_online_execution_failed", exception=type(error).__name__)
             await asyncio.to_thread(self.repository.fail_online, task_id, "drawing_online_unknown", "unknown")
 
     async def _run(self):
@@ -543,6 +625,7 @@ class DrawingTaskRunner:
                     pending.add_done_callback(lambda done, identity=registration:
                                               self._registration_finished(identity, done))
                 active = await asyncio.to_thread(self.repository.next_active, self.endpoint_key)
+                current_task = active
                 try:
                     if active and (self.gpu_queue is None or self.gpu_queue.active == str(active)):
                         await self.advance(active)
@@ -558,6 +641,7 @@ class DrawingTaskRunner:
                                    await asyncio.to_thread(self.repository.claim_next, self.endpoint_key)
                                    if self.gpu_queue is None else None)
                         if claimed:
+                            current_task = claimed.id
                             await self.advance(claimed.id)
                         elif expected is not None:
                             row = await asyncio.to_thread(self.repository.task_for_worker, expected)
@@ -565,7 +649,7 @@ class DrawingTaskRunner:
                                     and row["cleanup_status"] == "done"):
                                 self.gpu_queue.finish(str(expected))
                 except Exception as error:
-                    logging.getLogger(__name__).warning("drawing_execution_pending:%s", type(error).__name__)
+                    _drawing_event(current_task, "comfy", "drawing_execution_pending", exception=type(error).__name__)
                 delivery = await asyncio.to_thread(self.repository.next_delivery, self.endpoint_key)
                 if delivery:
                     await self.deliver(*delivery)
@@ -735,8 +819,10 @@ class DrawingTaskRunner:
                     _, _, result = await self.prompt_model.expand_drawing(
                         task["service_id"], profile, version, item["input"], intent,
                         workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [],
-                        refinement=stage == "refine", guidance=QWEN_EDIT_GUIDANCE if stage == "edit" else "")
-                    await asyncio.to_thread(self.repository.finish_stage_prompt, task_id, stage, profile, version, result)
+                        refinement=stage == "refine", guidance=QWEN_EDIT_GUIDANCE if stage == "edit" else "",
+                        task_id=task_id, stage=stage)
+                    if not await _save_stage_prompt(self.repository, task_id, stage, profile, version, result):
+                        return
                 return
             profile_id, revision = selection
             stages = split_stage_prompt(task.get("positive") or "", stored=True)
@@ -753,13 +839,16 @@ class DrawingTaskRunner:
             positive, negative, model_prompt = await self.prompt_model.expand_drawing(
                 task["service_id"], profile_id, revision, user_text, intent,
                 workflow_name=task["prompt_workflow_name"], aliases=task.get("prompt_aliases") or [],
-                refinement=bool(stages), guidance=guidance)
+                refinement=bool(stages), guidance=guidance, task_id=task_id,
+                stage="refine" if stages else "wish")
             await asyncio.to_thread(self.repository.finish_prompt_expansion,
                                     task_id, profile_id, revision, positive, negative, model_prompt)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             code = str(error) if isinstance(error, ValueError) else "drawing_processing_failed"
+            safe_code = code if re.fullmatch(r"[a-z0-9_]{1,64}", code) else "drawing_processing_failed"
+            _drawing_event(task_id, "prompt", "drawing_prompt_failed", code=safe_code)
             await self._fail_unsubmitted(task_id, code)
 
     def _prompt_finished(self, task_id, task):
@@ -775,9 +864,11 @@ class DrawingTaskRunner:
             raise
         except ValueError as error:
             if str(error) != "drawing_task_conflict":
+                code = str(error) if re.fullmatch(r"[a-z0-9_]{1,64}", str(error)) else "drawing_processing_failed"
+                _drawing_event(task_id, "comfy", "drawing_registration_failed", code=code)
                 await self._fail_unsubmitted(task_id, str(error))
         except Exception as error:
-            logging.getLogger(__name__).warning("drawing_registration_pending:%s", type(error).__name__)
+            _drawing_event(task_id, "comfy", "drawing_registration_pending", exception=type(error).__name__)
 
     def _registration_finished(self, task_id, task):
         self._registration_tasks.pop(task_id, None)
@@ -819,6 +910,17 @@ class DrawingTaskRunner:
         try:
             state = await client.state()
             boot = state["boot_id"]
+            if (task.get("input_bytes") or 0) > state.get("image_bytes", 8 * 1024 * 1024):
+                raise ValueError("drawing_resources_unsupported")
+            supported_pixels = state.get("image_pixels", 8_000_000)
+            if type(supported_pixels) is not int or supported_pixels < 1:
+                supported_pixels = 8_000_000
+            if supported_pixels < MAX_PIXELS and task.get("input_reference"):
+                image = await asyncio.to_thread(self.media.read, task["input_reference"],
+                                                expected_sha256=task["input_sha256"])
+                with Image.open(BytesIO(image), formats=["PNG", "JPEG", "WEBP"]) as source:
+                    if source.width * source.height > supported_pixels:
+                        raise ValueError("drawing_resources_unsupported")
             if task.get("capture_intermediate") and not state.get("intermediate_image"):
                 raise ValueError("drawing_resources_unsupported")
             if task["boot_id"] is not None and task["boot_id"] != boot:
@@ -915,16 +1017,20 @@ class DrawingTaskRunner:
                 await asyncio.to_thread(self.repository.defer_check, task_id, expected_version=task["row_version"], seconds=5)
                 return "unknown"
             if task["generation_status"] == "submitting" and not task["prompt_transport_started"]:
+                execution = await self._build_execution(task)
+                if execution.execution_hash != task["execution_hash"]:
+                    raise ValueError("drawing_execution_changed")
                 if self.gpu_queue is not None:
                     profile = (f'{task["preset_id"]}:{task["preset_revision"]}'
                                if task["operation"] == "draw" else "tag")
+                    if "AL1SRegionCrop" in execution.nodes and await client.switch("vision", None) != "ready":
+                        await asyncio.to_thread(self.repository.defer_check, task_id,
+                                                expected_version=task["row_version"], seconds=2)
+                        return "waiting_for_resources"
                     if await client.switch("draw", profile) != "ready":
                         await asyncio.to_thread(self.repository.defer_check, task_id,
                                                 expected_version=task["row_version"], seconds=2)
                         return "waiting_for_resources"
-                execution = await self._build_execution(task)
-                if execution.execution_hash != task["execution_hash"]:
-                    raise ValueError("drawing_execution_changed")
                 await self._start_progress(task, client, execution)
                 version = await asyncio.to_thread(self.repository.begin_submit, task_id,
                                                   expected_version=task["row_version"],
@@ -932,8 +1038,12 @@ class DrawingTaskRunner:
                 try:
                     receipt = await client.submit(task["prompt_id"], task["service_id"], task["operation"],
                                                   task["execution_hash"], execution.graph)
-                except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError) as error:
+                    _drawing_event(task_id, "comfy", "drawing_submit_exception", exception=type(error).__name__,
+                                   prompt_id=task["prompt_id"])
                     receipt = "unknown"
+                _drawing_event(task_id, "comfy", "drawing_submit_result", warning=receipt != "accepted",
+                               outcome=receipt, prompt_id=task["prompt_id"])
                 if receipt == "rejected":
                     await self._stop_progress(task_id)
                     version = await asyncio.to_thread(self.repository.transition, task_id, "submitting", "failed",
@@ -986,7 +1096,8 @@ class DrawingTaskRunner:
                     started = now
                 expired = (native_status == "pending" and task.get("expires_at") is not None
                            and now >= task["expires_at"])
-                timed_out = native_status != "pending" and started is not None and now - started >= timedelta(seconds=300)
+                timeout_seconds = 1800 if task["operation"] == "draw" else 300
+                timed_out = native_status != "pending" and started is not None and now - started >= timedelta(seconds=timeout_seconds)
                 if task["generation_status"] in {"running", "reconciling"} and (expired or timed_out):
                     await asyncio.to_thread(self.repository.transition, task_id, task["generation_status"], "cancelling",
                                             expected_version=version)
@@ -1022,14 +1133,18 @@ class DrawingTaskRunner:
             return None
         if not task.get("input_reference"):
             return task
-        valid = self._input_audit_valid(task, {"allow", "block"})
+        statuses = {"allow", "block"}
+        if mode == "r18":
+            statuses.add("not_required")
+        valid = self._input_audit_valid(task, statuses)
         if not valid:
             body = await asyncio.to_thread(self.media.read, task["input_reference"], expected_sha256=task["input_sha256"])
-            version = await asyncio.to_thread(self.repository.set_stage, task["id"], "input_audit",
-                                              expected_version=task["row_version"])
-            task = {**task, "row_version": version, "processing_stage": "input_audit"}
+            if mode == "green":
+                version = await asyncio.to_thread(self.repository.set_stage, task["id"], "input_audit",
+                                                  expected_version=task["row_version"])
+                task = {**task, "row_version": version, "processing_stage": "input_audit"}
             try:
-                decision = await self._audit(body)
+                decision = await self._audit(body, mode=mode)
             except Exception:
                 decision = AuditDecision("unknown", task["input_sha256"])
             version = await asyncio.to_thread(self.repository.record_input_audit, task["id"],
@@ -1037,7 +1152,19 @@ class DrawingTaskRunner:
             task = {**task, "row_version": version, "input_audit_status": decision.status,
                     "input_audit_sha256": decision.image_sha256, "input_audit_model_revision": decision.model_revision,
                     "input_audit_policy_version": decision.policy_version}
-        if await self._mode(task) == "green" and task["input_audit_status"] != "allow":
+        mode = await self._mode(task)
+        if mode == "green" and task["input_audit_status"] == "not_required":
+            body = await asyncio.to_thread(self.media.read, task["input_reference"], expected_sha256=task["input_sha256"])
+            version = await asyncio.to_thread(self.repository.set_stage, task["id"], "input_audit",
+                                              expected_version=task["row_version"])
+            task = {**task, "row_version": version, "processing_stage": "input_audit"}
+            decision = await self._audit(body)
+            version = await asyncio.to_thread(self.repository.record_input_audit, task["id"],
+                                              expected_version=task["row_version"], decision=decision)
+            task = {**task, "row_version": version, "input_audit_status": decision.status,
+                    "input_audit_sha256": decision.image_sha256, "input_audit_model_revision": decision.model_revision,
+                    "input_audit_policy_version": decision.policy_version}
+        if mode == "green" and task["input_audit_status"] != "allow":
             code = "drawing_input_blocked" if task["input_audit_status"] == "block" else "drawing_audit_unknown"
             version = await asyncio.to_thread(self.repository.transition, task["id"], task["generation_status"], "failed",
                 expected_version=task["row_version"], finished_at=datetime.now(UTC), error_code=code)
@@ -1053,10 +1180,13 @@ class DrawingTaskRunner:
 
     @staticmethod
     def _input_audit_valid(task, statuses):
-        return (bool(task.get("input_sha256")) and task.get("input_audit_status") in statuses
+        status = task.get("input_audit_status")
+        return (bool(task.get("input_sha256")) and status in statuses
                 and task.get("input_audit_sha256") == task.get("input_sha256")
-                and task.get("input_audit_model_revision") == MODEL_REVISION
-                and task.get("input_audit_policy_version") == POLICY_VERSION)
+                and ((status == "not_required" and task.get("input_audit_model_revision") is None
+                      and task.get("input_audit_policy_version") is None)
+                     or (status != "not_required" and task.get("input_audit_model_revision") == MODEL_REVISION
+                         and task.get("input_audit_policy_version") == POLICY_VERSION)))
 
     async def _release(self, task, client, version, *, pending_result=False):
         try:
@@ -1068,7 +1198,8 @@ class DrawingTaskRunner:
                 await asyncio.sleep(0.1)
             cleaned = state in {"released", "retained"} and await client.delete_history(
                 task["prompt_id"], task["service_id"], task["operation"], task["execution_hash"])
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError) as error:
+            _drawing_event(task["id"], "comfy", "drawing_resource_release_failed", exception=type(error).__name__)
             cleaned = False
         cleanup = "pending" if cleaned and pending_result else "done" if cleaned else "deferred"
         version = await asyncio.to_thread(self.repository.mark_cleanup, task["id"], expected_version=version,
@@ -1143,17 +1274,17 @@ class DrawingTaskRunner:
             kind = "tag_text" if allowed else "failure_notice"
         else:
             body = await asyncio.to_thread(self.media.read, task["output_reference"], expected_sha256=task["output_sha256"])
-            version = await asyncio.to_thread(self.repository.set_stage, task["id"], "output_audit",
-                                               expected_version=version)
-            decision = await self._audit(body)
-            version = await asyncio.to_thread(self.repository.record_audit, task["id"], expected_version=version, decision=decision)
-            kind = "image" if mode == "r18" or decision.status == "allow" else "failure_notice"
+            version, kind = await self._audit_output(task, body, version)
         return await asyncio.to_thread(self.repository.set_result_ready, task["id"], expected_version=version, reply_kind=kind)
 
     async def deliver(self, task_id, kind):
         task = await asyncio.to_thread(self.repository.task_for_worker, task_id)
         client = self.client_for_service(task["service_id"])
-        if client is None or self.sender is None or task["origin"] != "qq":
+        if task["origin"] != "qq":
+            return
+        if client is None or self.sender is None:
+            _drawing_event(task_id, "qq_gateway", "drawing_delivery_unavailable",
+                           reason="client_unavailable" if client is None else "sender_unavailable")
             return
         source = CommandSource(message_id=task["source_message_id"], scope_kind=task["scope_kind"],
                                target_id=task["target_id"], sender_id=task["sender_id"])
@@ -1178,6 +1309,7 @@ class DrawingTaskRunner:
         else:
             messages = {"drawing_input_blocked": "参考图未通过本群的绿色模式审核。",
                 "drawing_audit_blocked": "生成结果未通过本群的绿色模式审核。",
+                "drawing_resources_unsupported": "绘世扩展缺少此工作流需要的能力，请联系管理员更新。",
                 "drawing_audit_unknown": "图片审核暂不可用或无法确认，本次未发送图片。",
                 "drawing_negative_unsupported": "绿色模式需要工作流配置负面提示词入口，请联系管理员。",
                 "drawing_stage_invalid": "请用 /2 或【补全】开始第二段，标记只写一次，后面要有补全内容。负面条件放在最后。",
@@ -1188,8 +1320,10 @@ class DrawingTaskRunner:
                 "drawing_mode_changed_retry": "本群已切换为绿色模式，请重新发送绘图请求。",
                 "drawing_prompt_model_unconfigured": "请先在 AI 绘图通用设置中选择许愿提示词模型。",
                 "drawing_llm_timeout": "绘图提示词模型响应超时，请稍后重试。",
+                "drawing_prompt_save_busy": "提示词已生成，但任务记录持续被占用，保存失败。绘图尚未开始。",
                 "drawing_llm_provider_error": "绘图提示词模型请求失败，请检查模型配置或网络后重试。",
                 "drawing_wish_invalid": "整理绘图描述失败，请换一种说法后重试。",
+                "drawing_refinement_not_english": "第二段补全提示词纠正一次后仍未转成英文，绘图未开始。",
                 "drawing_online_rejected": "线上绘图服务拒绝请求，请联系管理员检查配置。",
                 "drawing_online_moderation_blocked": "线上绘图未通过服务商内容审核，请检查描述或参考图。",
                 "drawing_online_auth_failed": "线上绘图 API 认证失败，请联系管理员检查密钥。",
@@ -1233,7 +1367,8 @@ class DrawingTaskRunner:
                     messages[error_code] = "线上绘图结果未通过服务商审核，请调整描述或参考图。"
             parts = [{"type": "text", "text": messages.get(error_code, fallback)}]
         result = await self.sender.send(envelope, 0, parts, client, receipt_repository=self.repository,
-            receipt_kind=kind, media_root=root, prepared_image_guard=guard)
+            receipt_kind=kind, media_root=root, prepared_image_guard=guard,
+            image_max_bytes=MAX_BYTES, image_max_pixels=MAX_PIXELS)
         if kind == "result" and result.get("code") == "audit_recheck_required":
             await self._recheck_delivery(task_id)
 
@@ -1265,6 +1400,7 @@ class DrawingTaskRunner:
             await self._release(task, client, version)
             return
         if status in {"failed", "cancelled"}:
+            _drawing_event(task_id, "comfy", "drawing_comfy_terminal", outcome=status, prompt_id=task["prompt_id"])
             target = "cancelled" if status == "cancelled" else "failed"
             version = await asyncio.to_thread(self.repository.transition, task_id, task["generation_status"], target,
                 expected_version=task["row_version"], finished_at=datetime.now(UTC), error_code="drawing_generation_failed")
@@ -1303,13 +1439,14 @@ class DrawingTaskRunner:
                     expected_version=task["row_version"], size=len(body), checksum=checksum)
                 reference, checksum = await asyncio.to_thread(self.media.put, task_id, "output", body)
                 stage_fields = {}
+                mode = await self._mode(task, denied_fallback="green")
                 if task.get("capture_intermediate"):
                     try:
                         stage = await client.download_intermediate(task["prompt_id"], task["service_id"],
                             task["execution_hash"], output_node)
-                        audit = await self._audit(stage)
+                        audit = await self._audit(stage, mode=mode)
                         stage_hash = hashlib.sha256(stage).hexdigest()
-                        if audit.image_sha256 != stage_hash or audit.status not in {"allow", "block", "unknown"}:
+                        if audit.image_sha256 != stage_hash or audit.status not in {"allow", "block", "unknown", "not_required"}:
                             raise ValueError("drawing_audit_image_changed")
                         version = await asyncio.to_thread(self.repository.reserve_output, task_id,
                             expected_version=version, size=len(stage), checksum=stage_hash, intermediate=True)
@@ -1326,19 +1463,14 @@ class DrawingTaskRunner:
                     output_reference=reference, output_sha256=checksum, output_bytes=len(body), **stage_fields)
                 version, cleaned = await self._release(task, client, version, pending_result=True)
                 released = True
-                version = await asyncio.to_thread(self.repository.set_stage, task_id, "output_audit",
-                                                   expected_version=version)
-                decision = await self._audit(body)
-                version = await asyncio.to_thread(self.repository.record_audit, task_id,
-                                                   expected_version=version, decision=decision)
-                mode = await self._mode(task, denied_fallback="green")
-                kind = "image" if mode == "r18" or decision.status == "allow" else "failure_notice"
+                version, kind = await self._audit_output(task, body, version)
             version = await asyncio.to_thread(self.repository.set_result_ready, task_id,
                                                expected_version=version, reply_kind=kind)
             if cleaned:
                 version = await asyncio.to_thread(self.repository.mark_cleanup, task_id,
                                                   expected_version=version, status="done")
         except (httpx.HTTPError, OSError, TimeoutError, ValueError) as error:
+            _drawing_event(task_id, "comfy", "drawing_output_processing_failed", exception=type(error).__name__)
             fresh = await asyncio.to_thread(self.repository.task_for_worker, task_id)
             if fresh.get("cancel_requested") and fresh["generation_status"] in {"running", "reconciling", "cancelling"}:
                 version = await asyncio.to_thread(self.repository.transition, task_id, fresh["generation_status"],

@@ -19,6 +19,11 @@ from .commands import DrawingParseError, parse_drawing_event, resolve_reference
 ENDPOINT_KEY = "comfy-local-8188"
 
 
+def _admission_log(task_id, operation, reason):
+    logging.getLogger(__name__).warning(json.dumps({"event": "drawing_admission_failed", "level": "warning",
+        "task_id": str(task_id), "operation": operation, "reason": reason}, separators=(",", ":")))
+
+
 class _ControlReceipt:
     def __init__(self, repository, service_id, key, source, version):
         self.repository, self.service_id, self.key, self.source, self.version = repository, service_id, key, source, version
@@ -212,15 +217,22 @@ class DrawingService:
             return False
         if command is None:
             return False
+        task_id = self._task_id(row.service_id, command)
         settings = await asyncio.to_thread(self.repository.get_settings, row.service_id)
         if (not settings["enabled"] or not settings["applied_version"]
                 or settings["row_version"] != settings["applied_version"]
                 or settings["event_ws_url"] != row.event_url):
+            reason = ("drawing_disabled" if not settings["enabled"] else
+                      "settings_not_applied" if not settings["applied_version"] or
+                      settings["row_version"] != settings["applied_version"] else "qq_gateway_mismatch")
+            _admission_log(task_id, command.operation, reason)
             return False
         version = settings["applied_version"]
         if not await asyncio.to_thread(self.repository.allowed, row.service_id, command.source, version):
+            _admission_log(task_id, command.operation, "scope_denied")
             return False
         if await self._identity(row.service_id, client) != command.self_id:
+            _admission_log(task_id, command.operation, "qq_identity_unavailable")
             return False
         if await asyncio.to_thread(self.repository.find_source, row.service_id, command.source, command.self_id):
             return True
@@ -284,11 +296,13 @@ class DrawingService:
             return True
         except ValueError as error:
             code = str(error) if re.fullmatch(r'[a-z0-9_]{1,80}', str(error)) else 'drawing_processing_failed'
+            _admission_log(task_id, command.operation, code)
             logging.getLogger(__name__).warning('drawing_request_failed:%s', code)
             messages = {"drawing_scope_denied": "当前会话没有绘图权限。", "drawing_image_sender_invalid": "请回复当前会话中的单张图片。",
                 "drawing_group_preset_denied": "该群未启用此工作流。",
                 "drawing_image_scope_invalid": "只能使用当前会话中的图片。", "drawing_image_source_invalid": "请只引用一张图片。",
-                "drawing_image_invalid": "请使用不超过 8 MiB 的 PNG、JPEG 或 WebP 静态图片。",
+                "drawing_image_invalid": "请使用不超过 16 MiB 的 PNG、JPEG 或 WebP 静态图片。",
+                "drawing_image_dimensions_invalid": "参考图尺寸超限：宽和高都不能超过 4096 像素。",
                 "drawing_queue_full": "绘图队列已满，请稍后重试。",
                 "drawing_media_full": "绘图存储空间已满，请联系管理员清理历史任务。",
                 "drawing_route_changed": "工作流或绘图配置刚刚发生变化，请重新发送。",
@@ -303,6 +317,7 @@ class DrawingService:
                 "drawing_prompt_model_unconfigured": "请先在 AI 绘图通用设置中配置提示词模型，或直接提供正负面提示词。",
                 "drawing_online_preset_unavailable": "该线上绘图预设不可用，请联系管理员检查默认预设或编号。",
                 "drawing_online_unconfigured": "线上绘图模型尚未配置密钥，请联系管理员。",
+                "meme_media_size": "参考图为空或超过 16 MiB，请换一张图片。",
                 "meme_media_unavailable": "暂时无法读取引用图片，请重新发送或更换图片。",
                 "meme_media_source_rejected": "无法读取该图片来源，请重新发送图片。"}
             await self._control(row, client, command, version, "drawing_error", messages.get(str(error), "绘图暂不可用，请检查工作流和模型配置。"))

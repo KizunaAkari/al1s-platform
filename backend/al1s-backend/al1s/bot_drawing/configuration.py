@@ -12,13 +12,15 @@ from .capabilities import (
     _V8,
     _V9,
     _V10,
+    _V11,
+    _V12,
     _field,
     _input_capability,
     build_capabilities,
     compatible_inspection,
 )
 from .comfy import DrawingComfyClient
-from .contracts import PresetDraft, StagePromptRoutes
+from .contracts import LoraTriggerEdit, PresetDraft, StagePromptRoutes
 from .workflow import validate_workflow
 
 
@@ -94,7 +96,7 @@ class DrawingConfiguration:
         client = await self.client(service_id)
         try:
             state = await client.state()
-            if state.get("adapter") not in {_V8, _V9, _V10}:
+            if state.get("adapter") not in {_V8, _V9, _V10, _V11, _V12}:
                 raise ValueError("drawing_resources_unsupported")
             await client.set_retention(service_id, version, settings["enabled"], settings["keep_drawing_warm"])
             await client.set_automatic(service_id, version, True)
@@ -145,31 +147,42 @@ class DrawingConfiguration:
         owner = "al1s-drawing-" + hashlib.sha256((service_id.hex + "|" + endpoint).encode()).hexdigest()[:24]
         return self.resource_factory(endpoint, owner, token)
 
+    @staticmethod
+    def _lora_names(info):
+        try:
+            descriptor = info["LoraLoader"]["input"]["required"]["lora_name"]
+        except (KeyError, TypeError):
+            raise ValueError("drawing_node_schema_invalid") from None
+        field = _input_capability(descriptor, _field("STRING", asset="loras"))
+        if field.choices is None or len(field.choices) > 5000 or any(
+                not name or len(name) > 512 for name in field.choices):
+            raise ValueError("drawing_node_schema_invalid")
+        return list(field.choices)
+
     async def loras(self, service_id: UUID) -> dict:
         await asyncio.to_thread(self.repository.get_settings, service_id)
         client = await self.client(service_id)
         try:
             info = await client.node_info(["LoraLoader"])
-            try:
-                descriptor = info["LoraLoader"]["input"]["required"]["lora_name"]
-            except (KeyError, TypeError):
-                raise ValueError("drawing_node_schema_invalid") from None
-            field = _input_capability(descriptor, _field("STRING", asset="loras"))
-            if field.choices is None or len(field.choices) > 5000 or any(
-                    not name or len(name) > 512 for name in field.choices):
-                raise ValueError("drawing_node_schema_invalid")
-            return {"items": list(field.choices)}
+            names = self._lora_names(info)
+            triggers = await asyncio.to_thread(self.repository.lora_trigger_words, service_id, names)
+            return {"items": names, "trigger_words": triggers}
         finally:
             await client.close()
 
     async def save_preset(self, service_id: UUID, draft: PresetDraft, aliases: dict, *, enabled: bool,
                           preset_id: UUID | None, expected_version: int, operation_id: str,
-                          number: int | None = None, prompt_routes: StagePromptRoutes | None = None) -> dict:
+                          number: int | None = None, prompt_routes: StagePromptRoutes | None = None,
+                          lora_trigger_edits: list[LoraTriggerEdit] | None = None) -> dict:
         classes = _classes(draft)
         client = await self.client(service_id)
         try:
             state = await client.state()
-            info = await client.node_info(classes)
+            info = await client.node_info(sorted(set(classes) | {"LoraLoader"}) if lora_trigger_edits else classes)
+            if lora_trigger_edits:
+                names = set(self._lora_names(info))
+                if any(edit.file not in names for edit in lora_trigger_edits):
+                    raise ValueError("drawing_lora_invalid")
             capabilities = build_capabilities(info, classes, adapter_version=state["adapter"])
             workflow = validate_workflow(draft, capabilities)
         finally:
@@ -178,6 +191,7 @@ class DrawingConfiguration:
             enabled=enabled, preset_id=preset_id, expected_version=expected_version,
             operation_id=operation_id,
             **({"prompt_routes": prompt_routes} if prompt_routes is not None else {}),
+            **({"lora_trigger_edits": lora_trigger_edits} if lora_trigger_edits else {}),
             **({"number": number} if number is not None else {}))
         return result.json_dict()
 

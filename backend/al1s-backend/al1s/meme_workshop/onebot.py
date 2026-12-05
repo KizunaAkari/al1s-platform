@@ -9,6 +9,20 @@ from al1s.infrastructure.direct_http import DirectHttpError, post_json_direct
 from al1s.meme_workshop.contracts import CommandSource, RenderedImage
 
 
+def _send_error(code: str, *, layer: str, reason: str, retcode=None, http_status=None, network_reason=None,
+                gateway_status=None):
+    error = ValueError(code)
+    error.diagnostic = {"layer": layer, "reason": reason,
+                        "retcode": retcode if type(retcode) is int and -(2 ** 31) <= retcode < 2 ** 31 else None,
+                        "http_status": http_status if type(http_status) is int and 100 <= http_status <= 599 else None,
+                        "network_reason": network_reason if isinstance(network_reason, str) and network_reason in {
+                            "timeout", "dns", "tls", "connection_refused", "network"} else None,
+                        "gateway_status": (gateway_status if isinstance(gateway_status, str) and
+                                           gateway_status in {"ok", "failed", "async"} else "invalid")
+                        if layer == "qq_response" else None}
+    return error
+
+
 def identity(value: object) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
@@ -159,14 +173,17 @@ class OneBotClient:
                 max_response_bytes=max_response_bytes,
             )
         except DirectHttpError as exc:
-            raise ValueError("onebot_operation_unknown") from exc
+            raise _send_error("onebot_operation_unknown", layer="qq_gateway", reason=exc.code,
+                              http_status=exc.http_status, network_reason=exc.network_reason) from exc
         if (
             not isinstance(result, dict)
             or isinstance(result.get("retcode"), bool)
             or result.get("retcode") != 0
             or result.get("status") != "ok"
         ):
-            raise ValueError("onebot_operation_rejected")
+            raise _send_error("onebot_operation_rejected", layer="qq_response", reason="rejected",
+                              retcode=result.get("retcode") if isinstance(result, dict) else None,
+                              gateway_status=result.get("status") if isinstance(result, dict) else None)
         return result.get("data")
 
     def post(self, action: str, payload: dict[str, object]) -> dict[str, Any]:
@@ -229,7 +246,9 @@ class OneBotClient:
         return str(data["message_id"])
 
     def send_segments(self, source: CommandSource, parts: list[dict[str, object]], *,
-                      quote: bool = True) -> str:
+                      quote: bool = True, max_image_bytes: int = 8 * 1024 * 1024) -> str:
+        if type(max_image_bytes) is not int or not 0 < max_image_bytes <= 16 * 1024 * 1024:
+            raise ValueError("onebot_media_invalid")
         segments: list[dict[str, object]] = (
             [{"type": "reply", "data": {"id": source.message_id}}] if quote else []
         )
@@ -244,7 +263,8 @@ class OneBotClient:
                 segments.append({"type": "text", "data": {"text": value}})
             elif kind in {"image", "record"} and isinstance(part.get("body"), bytes):
                 body = part["body"]
-                if not body or len(body) > 8 * 1024 * 1024:
+                limit = max_image_bytes if kind == "image" else 8 * 1024 * 1024
+                if not body or len(body) > limit:
                     raise ValueError("onebot_media_invalid")
                 segments.append({"type": kind, "data": {
                     "file": "base64://" + base64.b64encode(body).decode("ascii")}})
@@ -256,5 +276,5 @@ class OneBotClient:
         })
         message_id = data.get("message_id")
         if isinstance(message_id, bool) or not isinstance(message_id, (int, str)):
-            raise ValueError("onebot_receipt_unknown")
+            raise _send_error("onebot_receipt_unknown", layer="qq_response", reason="receipt_missing")
         return str(message_id)

@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import PureWindowsPath
@@ -170,7 +171,10 @@ def _adapt_inputs_and_output(source, draft):
 
 def _check_qwen_edit(graph, draft, bindings):
     qwen = [(key, value) for key, value in graph.items() if value["class_type"] == "TextEncodeQwenImage21"]
+    poses = [(key, value) for key, value in graph.items() if value["class_type"] == "AL1SPoseControl"]
     if not qwen:
+        if poses:
+            raise ValueError("drawing_qwen_edit_invalid")
         return
     samplers = [value for value in graph.values() if value["class_type"] == "KSampler"]
     if len(qwen) != 1 or draft.kind != "image_edit" or not bindings.image:
@@ -187,9 +191,16 @@ def _check_qwen_edit(graph, draft, bindings):
     qwen_sampler_id, sample = qwen_samplers[0]
     clip = _link(values["clip"])
     vae = _link(values["vae"])
+    image_link = _link(values["images.image_1"])
+    region = graph.get(image_link[0], {}) if image_link and image_link[1] == 0 else {}
+    region_id = image_link[0] if region.get("class_type") == "AL1SRegionCrop" else None
+    image_valid = (_link(region.get("inputs", {}).get("image")) == (bindings.image.node_id, 0)
+                   if region_id else image_link == (bindings.image.node_id, 0))
+    if not region_id and any(node["class_type"] in {"AL1SRegionCrop", "AL1SRegionStitch"} for node in graph.values()):
+        raise ValueError("drawing_qwen_edit_invalid")
     if (bindings.positive != PortBinding(node_id=node_id, input_name="prompt")
             or bindings.negative != PortBinding(node_id=node_id, input_name="negative_prompt")
-            or _link(values["images.image_1"]) != (bindings.image.node_id, 0)
+            or not image_valid
             or graph.get(bindings.image.node_id, {}).get("class_type") != "ImageReceiver"
             or clip is None or clip[1] != 0 or graph[clip[0]]["class_type"] != "CLIPLoader"
             or graph[clip[0]]["inputs"].get("type") != "qwen_image"
@@ -197,11 +208,23 @@ def _check_qwen_edit(graph, draft, bindings):
             or values["resolution"] != 0 or type(values["resolution"]) is not int
             or _link(sample["positive"]) != (node_id, 0) or _link(sample["negative"]) != (node_id, 1)
             or _link(sample["latent_image"]) != (node_id, 2)
-            or type(sample["cfg"]) not in {int, float} or sample["cfg"] <= 1
+            or type(sample["cfg"]) not in {int, float} or sample["cfg"] < 1
             or sample["denoise"] != 1):
         raise ValueError("drawing_qwen_edit_invalid")
+    if poses:
+        if len(poses) != 1:
+            raise ValueError("drawing_qwen_edit_invalid")
+        pose_id, pose = poses[0]
+        pose_inputs = pose["inputs"]
+        model_link = _link(pose_inputs.get("model"))
+        if (_link(sample.get("model")) != (pose_id, 0)
+                or _link(pose_inputs.get("image")) != image_link
+                or _link(pose_inputs.get("vae")) != vae
+                or model_link is None or model_link[1] != 0
+                or graph.get(model_link[0], {}).get("class_type") != "UNETLoader"):
+            raise ValueError("drawing_qwen_edit_invalid")
     if bindings.secondary_positive is None:
-        if len(samplers) != 1:
+        if len(samplers) != 1 or region_id:
             raise ValueError("drawing_qwen_edit_invalid")
         return
     if len(samplers) != 2 or bindings.secondary_negative is None:
@@ -229,6 +252,21 @@ def _check_qwen_edit(graph, draft, bindings):
             or (bindings.secondary_seed is not None and
                 bindings.secondary_seed != PortBinding(node_id=second_id, input_name="seed"))):
         raise ValueError("drawing_qwen_edit_invalid")
+    if region_id:
+        save = graph.get(bindings.output.node_id, {})
+        stitched_link = _link(save.get("inputs", {}).get("images"))
+        stitch = graph.get(stitched_link[0], {}) if stitched_link and stitched_link[1] == 0 else {}
+        edited_link = _link(stitch.get("inputs", {}).get("edited"))
+        final_decode = graph.get(edited_link[0], {}) if edited_link and edited_link[1] == 0 else {}
+        if (sum(n["class_type"] == "AL1SRegionCrop" for n in graph.values()) != 1
+                or sum(n["class_type"] == "AL1SRegionStitch" for n in graph.values()) != 1
+                or stitch.get("class_type") != "AL1SRegionStitch"
+                or _link(stitch["inputs"].get("original")) != (bindings.image.node_id, 0)
+                or _link(stitch["inputs"].get("region")) != (region_id, 1)
+                or final_decode.get("class_type") not in {"VAEDecode", "VAEDecodeTiled"}
+                or _link(final_decode["inputs"].get("samples")) != (second_id, 0)
+                or _link(final_decode["inputs"].get("vae")) != vae_input):
+            raise ValueError("drawing_qwen_edit_invalid")
 
 
 def _pure_upscale(graph, bindings) -> bool:
@@ -409,6 +447,36 @@ def ensure_workflow_intact(workflow: ValidatedWorkflow) -> None:
         raise ValueError("drawing_snapshot_changed")
 
 
+def active_refinement_lora(graph: dict, bindings: dict) -> str | None:
+    key = "al1s_refine_lora"
+    node = graph.get(key, {})
+    inputs = node.get("inputs", {})
+    if node.get("class_type") != "LoraLoader" or not (inputs.get("strength_model") or inputs.get("strength_clip")):
+        return None
+    pos = (bindings.get("secondary_positive") or {}).get("node_id")
+    neg = (bindings.get("secondary_negative") or {}).get("node_id")
+    if not pos or not neg or any(graph.get(n, {}).get("inputs", {}).get("clip") != [key, 1] for n in (pos, neg)):
+        return None
+    if any(n["class_type"] == "KSampler" and n["inputs"].get("model") == [key, 0]
+           and n["inputs"].get("positive") == [pos, 0] and n["inputs"].get("negative") == [neg, 0]
+           for n in graph.values()):
+        return inputs["lora_name"]
+    return None
+
+
+def _append_trigger_words(positive: str, words: str) -> str:
+    def normalized(value):
+        return " ".join(unicodedata.normalize("NFKC", value).casefold().replace("_", " ").split())
+    existing = normalized(positive)
+    extra = []
+    for word in re.split("[,，]", words):
+        tag = normalized(word)
+        if tag and not re.search(r"(?<!\w)" + re.escape(tag) + r"(?!\w)", existing):
+            extra.append(word.strip())
+            existing += ", " + tag
+    return "\n".join(part for part in (positive, ", ".join(extra)) if part)
+
+
 def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "", *,
                      mode: str | None = None, refinement_negative: str = "", stage_prompts: dict | None = None) -> dict:
     if (not isinstance(positive, str) or not isinstance(negative, str)
@@ -454,10 +522,11 @@ def workflow_prompts(bindings: InputBindings, positive: str, negative: str = "",
         secondary_negative = negative
         if (stages or stage_prompts is not None) and refinement_negative and refinement_negative not in negative:
             secondary_negative = "\n".join(value for value in (negative, refinement_negative) if value.strip())
+        submitted_positive = "\n".join(value for value in (bindings.secondary_positive_prefix, secondary) if value.strip())
+        if stage_prompts and stage_prompts["refine"].get("trigger_words"):
+            submitted_positive = _append_trigger_words(submitted_positive, stage_prompts["refine"]["trigger_words"])
         formatted.append({
-            "positive": "\n".join(
-                value for value in (bindings.secondary_positive_prefix, secondary)
-                if value.strip()),
+            "positive": submitted_positive,
             "negative": (
                 "\n".join(value for value in (bindings.secondary_negative_prefix, secondary_negative)
                           if value.strip())
@@ -519,6 +588,9 @@ def instantiate_workflow(workflow: ValidatedWorkflow, positive: str, negative: s
 
 
 _MANAGED_CLASSES = {
+    "AL1SRegionCrop": "AL1SManagedRegionCrop",
+    "AL1SRegionStitch": "AL1SManagedRegionStitch",
+    "AL1SPoseControl": "AL1SManagedPoseControl",
     "CheckpointLoaderSimple": "AL1SCheckpointLoader",
     "UNETLoader": "AL1SUNETLoader",
     "CLIPLoader": "AL1SCLIPLoader",
@@ -563,11 +635,28 @@ def managed_graph(graph: dict, prompt_id: UUID, *, intermediate_source=None) -> 
             node["inputs"]["al1s_prompt_id"] = str(prompt_id)
     if len(outputs) != 1:
         raise ValueError("drawing_output_invalid")
+    regions = [node_id for node_id, node in result.items() if node["class_type"] == "AL1SManagedRegionCrop"]
+    if regions:
+        if len(regions) != 1:
+            raise ValueError("drawing_workflow_invalid")
+        for node in result.values():
+            if node["class_type"] in {"AL1SUNETLoader", "AL1SCLIPLoader", "AL1SVAELoader", "AL1SCheckpointLoader"}:
+                node["inputs"]["region_ready"] = [regions[0], 1]
     if intermediate_source is not None:
         link = _link(intermediate_source)
         if (not link or link[1] != 0 or result.get(link[0], {}).get("class_type") != "VAEDecode"
                 or result[outputs[0]]["class_type"] != "AL1SSaveImage"):
             raise ValueError("drawing_output_invalid")
+        final_link = _link(result[outputs[0]]["inputs"].get("images"))
+        stitch = result.get(final_link[0], {}) if final_link and final_link[1] == 0 else {}
+        if stitch.get("class_type") == "AL1SManagedRegionStitch":
+            node_id = "al1s_region_intermediate"
+            if node_id in result or len(result) >= 100:
+                raise ValueError("drawing_workflow_invalid")
+            result[node_id] = {"class_type": "AL1SManagedRegionStitch", "inputs": {
+                "original": deepcopy(stitch["inputs"]["original"]), "edited": list(link),
+                "region": deepcopy(stitch["inputs"]["region"]), "al1s_prompt_id": str(prompt_id)}}
+            link = (node_id, 0)
         result[outputs[0]]["inputs"]["intermediate_image"] = list(link)
     return ExecutionGraph(result, _hash(result, limit=MAX_GRAPH_BYTES + MAX_IMAGE_DATA),
                           OutputBinding(node_id=outputs[0]))

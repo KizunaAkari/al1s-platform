@@ -52,6 +52,13 @@ static TEXT_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid text-level regex")
 });
+static RUST_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\[\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+\s+(trace|debug|info|warn|error)\s+[^\]]+\]")
+        .expect("valid Rust log-level regex")
+});
+static NODE_WARNING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\(node:\d+\)\s+[A-Za-z]*Warning:").expect("valid Node warning regex")
+});
 static NGINX_LEVEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} ",
@@ -110,6 +117,8 @@ pub(super) fn describe(body: &str, priority: u16) -> (Level, String, bool) {
         let stripped = ANSI.replace_all(body, "");
         if let Some(c) = NGINX_LEVEL.captures(stripped.trim()) {
             level = c[1].into();
+        } else if let Some(c) = RUST_LEVEL.captures(stripped.trim()) {
+            level = c[1].to_lowercase();
         } else if let Some(c) = TEXT_LEVEL.captures(stripped.trim()) {
             level = c
                 .get(1)
@@ -117,10 +126,19 @@ pub(super) fn describe(body: &str, priority: u16) -> (Level, String, bool) {
                 .expect("matched level")
                 .as_str()
                 .to_lowercase();
+        } else if NODE_WARNING.is_match(stripped.trim()) {
+            level = "warning".into();
         } else if matches!(
             body.trim(),
             "[PMHQ-INIT] Step 0: Checking main process" | "[PMHQ-INIT] Step 1: Initializing logger"
-        ) {
+        ) || body
+            .trim()
+            .strip_prefix("[PMHQ-INIT] Step 0: Not main process (PID ")
+            .and_then(|rest| rest.split_once("), skipping. cmdline: "))
+            .is_some_and(|(pid, _)| {
+                !pid.is_empty() && pid.bytes().all(|digit| digit.is_ascii_digit())
+            })
+        {
             level = "info".into();
         }
     }

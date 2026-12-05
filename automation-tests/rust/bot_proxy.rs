@@ -25,6 +25,13 @@ fn plan(group: &str, path: &str, method: &str) -> RequestPlan {
 }
 
 #[test]
+fn drawing_image_preview_limit_is_separate_from_other_routes() {
+    assert_eq!(plan("ai", &format!("drawing/{ID}/presets/{ID}/preview"), "POST").limit, 17 * 1024 * 1024);
+    assert_eq!(plan("ai", &format!("drawing/{ID}/presets/{ID}/check"), "POST").limit, 9 * 1024 * 1024);
+    assert_eq!(plan("ai", &format!("image-search/{ID}/test/lens"), "POST").limit, 8 * 1024 * 1024);
+}
+
+#[test]
 fn compatibility_table_keeps_route_specific_limits_and_timeouts() {
     for engine in [
         "lens", "saucenao", "tracemoe", "iqdb", "baidu", "bing", "yandex", "google",
@@ -74,7 +81,7 @@ fn compatibility_table_keeps_route_specific_limits_and_timeouts() {
             "ai",
             format!("drawing/{ID}/presets/{ID}/preview"),
             "POST",
-            9 * 1024 * 1024,
+            17 * 1024 * 1024,
             15,
         ),
         (
@@ -202,6 +209,111 @@ async fn spawn(app: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()
         axum::serve(listener, app).await.unwrap();
     });
     (address, task)
+}
+
+#[tokio::test]
+async fn drawing_image_proxy_allows_large_images_only_for_drawing_routes() {
+    use axum::body::Bytes;
+    use crate::bot_proxy::ProxyError;
+
+    let (address, server) = spawn(Router::new().fallback(any(|request: Request| async move {
+        let size = if request.uri().path().ends_with("/intermediate-image") {
+            16 * 1024 * 1024 + 1
+        } else {
+            9 * 1024 * 1024
+        };
+        ([("x-al1s-meme-role", "qq")], vec![0u8; size])
+    }))).await;
+    let proxy = BotProxy::new("", &format!("http://{address}"), TOKEN).unwrap();
+    let image = plan("ai", &format!("drawing/{ID}/tasks/{ID}/image"), "GET");
+    let output = proxy.forward(image, Method::GET, Bytes::new(), &HeaderMap::new()).await.unwrap();
+    assert_eq!(output.body.len(), 9 * 1024 * 1024);
+    let oversized = plan("ai", &format!("drawing/{ID}/tasks/{ID}/intermediate-image"), "GET");
+    assert!(matches!(proxy.forward(oversized, Method::GET, Bytes::new(), &HeaderMap::new()).await,
+                     Err(ProxyError::InvalidResponse)));
+    let generic = plan("ai", &format!("status/{ID}"), "GET");
+    assert!(matches!(proxy.forward(generic, Method::GET, Bytes::new(), &HeaderMap::new()).await,
+                     Err(ProxyError::InvalidResponse)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn drawing_gateway_records_safe_upstream_failure() {
+    use axum::body::Bytes;
+
+    let (address, server) = spawn(Router::new().fallback(any(|| async move {
+        (StatusCode::BAD_GATEWAY, [("x-al1s-meme-role", "qq")], "secret-response")
+    }))).await;
+    let (logs, mut received) = tokio::sync::mpsc::channel(4);
+    let proxy = BotProxy::new("", &format!("http://{address}"), TOKEN).unwrap().with_logs(logs);
+    let drawing = plan("ai", &format!("drawing/{ID}/tasks/{ID}"), "GET");
+    let response = proxy.forward(drawing, Method::GET, Bytes::new(), &HeaderMap::new()).await.unwrap();
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(response.body, b"secret-response");
+    let event = received.recv().await.unwrap();
+    let diagnostic: Value = serde_json::from_str(&event.message).unwrap();
+    assert_eq!(diagnostic["event"], "drawing_gateway_failed");
+    assert_eq!(diagnostic["reason"], "upstream_http_status");
+    assert_eq!(diagnostic["http_status"], 502);
+    assert_eq!(diagnostic["task_id"], ID);
+    assert!(!event.message.contains("secret-response"));
+    assert!(!event.message.contains(TOKEN));
+
+    let other = plan("ai", &format!("status/{ID}"), "GET");
+    proxy.forward(other, Method::GET, Bytes::new(), &HeaderMap::new()).await.unwrap();
+    assert!(received.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn drawing_gateway_records_connection_failure() {
+    use axum::body::Bytes;
+    let (logs, mut received) = tokio::sync::mpsc::channel(2);
+    let proxy = BotProxy::new("", "http://127.0.0.1:0", TOKEN).unwrap().with_logs(logs);
+    let drawing = plan("ai", &format!("drawing/{ID}/tasks/{ID}"), "GET");
+    assert!(proxy.forward(drawing, Method::GET, Bytes::new(), &HeaderMap::new()).await.is_err());
+    let event = received.recv().await.unwrap();
+    let diagnostic: Value = serde_json::from_str(&event.message).unwrap();
+    assert_eq!(diagnostic["reason"], "connect_error");
+    assert_eq!(diagnostic["task_id"], ID);
+}
+
+#[tokio::test]
+async fn drawing_gateway_retires_idle_connections_before_backend_keepalive_expires() {
+    use std::time::Duration;
+    use axum::body::Bytes;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let Ok(size) = socket.read(&mut chunk).await else { break };
+                    if size == 0 { break; }
+                    buffer.extend_from_slice(&chunk[..size]);
+                    if buffer.windows(4).any(|part| part == b"\r\n\r\n") {
+                        if socket.write_all(b"HTTP/1.1 200 OK\r\nx-al1s-meme-role: qq\r\ncontent-length: 2\r\n\r\n{}").await.is_err() { break; }
+                        buffer.clear();
+                    }
+                }
+            });
+        }
+    });
+    let proxy = BotProxy::new("", &format!("http://{address}"), TOKEN).unwrap();
+    let path = format!("drawing/{ID}/settings");
+    proxy.forward(plan("ai", &path, "GET"), Method::GET, Bytes::new(), &HeaderMap::new()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    proxy.forward(plan("ai", &path, "GET"), Method::GET, Bytes::new(), &HeaderMap::new()).await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    server.abort();
 }
 
 #[tokio::test]

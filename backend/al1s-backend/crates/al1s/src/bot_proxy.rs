@@ -1,11 +1,18 @@
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Bytes,
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
 };
 use reqwest::{Client, Url};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::retained_logs::{Level, LocalLog};
 
 mod routes;
 
@@ -24,6 +31,7 @@ pub(crate) struct BotProxy {
     qq: Option<Url>,
     credential: Option<HeaderValue>,
     vision: Url,
+    logs: Option<mpsc::Sender<LocalLog>>,
 }
 
 pub(crate) struct BackendResponse {
@@ -36,6 +44,8 @@ pub(crate) struct BackendResponse {
 pub(crate) enum ProxyError {
     Unconfigured,
     Unavailable,
+    Timeout,
+    Connect,
     InvalidResponse,
 }
 
@@ -43,8 +53,64 @@ impl ProxyError {
     pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Unconfigured => "表情包Bot后端尚未配置",
-            Self::Unavailable => "表情包Bot后端暂时不可用, 请核对后重试",
+            Self::Unavailable | Self::Timeout | Self::Connect => {
+                "表情包Bot后端暂时不可用, 请核对后重试"
+            }
             Self::InvalidResponse => "表情包Bot后端响应无效",
+        }
+    }
+
+    fn transport(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    fn transport_reason(error: &reqwest::Error) -> &'static str {
+        use std::error::Error as _;
+
+        if error.is_timeout() {
+            return "timeout";
+        }
+        if error.is_connect() {
+            return "connect_error";
+        }
+        let mut source = error.source();
+        for _ in 0..8 {
+            let Some(cause) = source else { break };
+            if let Some(error) = cause.downcast_ref::<io::Error>() {
+                match error.kind() {
+                    io::ErrorKind::ConnectionReset => return "connection_reset",
+                    io::ErrorKind::ConnectionAborted => return "connection_aborted",
+                    io::ErrorKind::BrokenPipe => return "broken_pipe",
+                    io::ErrorKind::UnexpectedEof => return "unexpected_eof",
+                    _ => {}
+                }
+            }
+            source = cause.source();
+        }
+        if error.is_builder() {
+            "request_invalid"
+        } else if error.is_body() {
+            "body_error"
+        } else if error.is_request() {
+            "request_error"
+        } else {
+            "transport_error"
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Unavailable => "transport_error",
+            Self::Timeout => "timeout",
+            Self::Connect => "connect_error",
+            Self::InvalidResponse => "invalid_response",
         }
     }
 }
@@ -54,6 +120,7 @@ impl BotProxy {
         let client = Client::builder()
             .no_proxy()
             .retry(reqwest::retry::never())
+            .pool_idle_timeout(Duration::from_secs(4))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "cannot initialize Bot proxy")?;
@@ -71,7 +138,42 @@ impl BotProxy {
             qq: parse_origin(qq)?,
             credential,
             vision: Url::parse(DEFAULT_VISION_ORIGIN).expect("fixed local vision origin"),
+            logs: None,
         })
+    }
+
+    pub(crate) fn with_logs(mut self, logs: mpsc::Sender<LocalLog>) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    fn log_drawing_gateway(
+        &self,
+        request: &RequestPlan,
+        reason: &'static str,
+        status: Option<StatusCode>,
+        started: Instant,
+    ) {
+        if !matches!(request.destination, Destination::Qq)
+            || !request.path.starts_with("/api/v1/bots/ai/drawing/")
+        {
+            return;
+        }
+        let task_id = request
+            .path
+            .split_once("/tasks/")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .map(|value| value.to_string());
+        if let Some(logs) = &self.logs {
+            let _ = logs.try_send(LocalLog {
+                occurred_at: chrono::Utc::now(),
+                level: Level::Warning,
+                message: json!({"event":"drawing_gateway_failed", "component":"platform_gateway",
+                    "task_id":task_id, "reason":reason, "http_status":status.map(|value| value.as_u16()),
+                    "elapsed_ms":started.elapsed().as_millis().min(u64::MAX as u128) as u64}).to_string(),
+            });
+        }
     }
 
     #[cfg(test)]
@@ -88,13 +190,20 @@ impl BotProxy {
         body: Bytes,
         headers: &HeaderMap,
     ) -> Result<BackendResponse, ProxyError> {
+        let started = Instant::now();
         let (origin, role) = match request.destination {
             Destination::Default => (self.discord.as_ref(), None),
             Destination::Discord => (self.discord.as_ref(), Some("discord")),
             Destination::Qq => (self.qq.as_ref(), Some("qq")),
         };
-        let mut endpoint = origin.cloned().ok_or(ProxyError::Unconfigured)?;
-        let credential = self.credential.as_ref().ok_or(ProxyError::Unconfigured)?;
+        let mut endpoint = origin.cloned().ok_or_else(|| {
+            self.log_drawing_gateway(&request, "unconfigured", None, started);
+            ProxyError::Unconfigured
+        })?;
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            self.log_drawing_gateway(&request, "unconfigured", None, started);
+            ProxyError::Unconfigured
+        })?;
         endpoint.set_path(&request.path);
         endpoint.set_query(request.query.as_deref());
         let mut outgoing = self
@@ -119,18 +228,29 @@ impl BotProxy {
         if !body.is_empty() {
             outgoing = outgoing.body(body);
         }
-        let response = outgoing.send().await.map_err(|_| ProxyError::Unavailable)?;
+        let response = outgoing.send().await.map_err(|error| {
+            let reason = ProxyError::transport_reason(&error);
+            let error = ProxyError::transport(&error);
+            self.log_drawing_gateway(&request, reason, None, started);
+            error
+        })?;
         let status = response.status();
-        if status.is_redirection()
-            || role.is_some_and(|expected| {
-                response
-                    .headers()
-                    .get(ROLE_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    != Some(expected)
-            })
-        {
+        if status.is_redirection() {
+            self.log_drawing_gateway(&request, "redirect_rejected", Some(status), started);
             return Err(ProxyError::InvalidResponse);
+        }
+        if role.is_some_and(|expected| {
+            response
+                .headers()
+                .get(ROLE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                != Some(expected)
+        }) {
+            self.log_drawing_gateway(&request, "role_mismatch", Some(status), started);
+            return Err(ProxyError::InvalidResponse);
+        }
+        if status.is_client_error() || status.is_server_error() {
+            self.log_drawing_gateway(&request, "upstream_http_status", Some(status), started);
         }
         let media_type = response
             .headers()
@@ -138,9 +258,21 @@ impl BotProxy {
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
         if media_type.as_bytes().len() > 128 {
+            self.log_drawing_gateway(&request, "invalid_content_type", Some(status), started);
             return Err(ProxyError::InvalidResponse);
         }
-        let body = read_body(response, MAX_RESPONSE).await?;
+        let drawing_image = matches!(request.destination, Destination::Qq)
+            && request.path.starts_with("/api/v1/bots/ai/drawing/")
+            && (request.path.ends_with("/image") || request.path.ends_with("/intermediate-image"));
+        let limit = if drawing_image {
+            16 * 1024 * 1024
+        } else {
+            MAX_RESPONSE
+        };
+        let body = read_body(response, limit).await.map_err(|error| {
+            self.log_drawing_gateway(&request, error.reason(), Some(status), started);
+            error
+        })?;
         Ok(BackendResponse {
             status,
             media_type,
@@ -261,7 +393,7 @@ async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| ProxyError::Unavailable)?
+        .map_err(|error| ProxyError::transport(&error))?
     {
         if chunk.len() > limit - bytes.len() {
             return Err(ProxyError::InvalidResponse);

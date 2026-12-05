@@ -19,6 +19,27 @@ use crate::retained_logs::{
     run_receiver,
 };
 
+#[test]
+fn qq_runtime_log_levels_follow_explicit_severity() {
+    let scratch = Fixture::new();
+    let now = Utc::now();
+    let mut writer = RetainedWriter::open(scratch.0.clone()).unwrap();
+    for body in [
+        "[2026-12-04T09:20:02Z INFO  pmhq::pipe_channel] [DLL] Initialization complete",
+        "[2026-12-04T09:20:02Z ERROR pmhq::pipe_channel] [DLL] Initialization failed",
+        "(node:11) ExperimentalWarning: SQLite is an experimental feature",
+        "[PMHQ-INIT] Step 0: Not main process (PID 339), skipping. cmdline: /proc/self/exe --type=utility",
+    ] {
+        writer.receive(datagram(now, "al1s/al1s-bot-qq", body).as_bytes(), now).unwrap();
+    }
+    writer.flush_and_close().unwrap();
+    let page = read_page(&scratch.0, LogScope::Bot(Bot::Qq), Source::Bot, Filter::All, now).unwrap();
+    for (needle, expected) in [(" INFO ", Level::Info), (" ERROR ", Level::Error),
+                               ("ExperimentalWarning", Level::Warning), ("Not main process", Level::Info)] {
+        assert_eq!(page.items.iter().find(|entry| entry.message.contains(needle)).unwrap().level, expected);
+    }
+}
+
 #[tokio::test]
 async fn administrator_reads_bot_and_platform_logs_with_the_ops_route_absent() {
     use crate::http::{AdminSessions, operations_routes};

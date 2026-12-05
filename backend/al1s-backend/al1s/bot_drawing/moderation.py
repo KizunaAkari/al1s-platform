@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-from al1s.meme_workshop.images import MAX_BYTES
+from al1s.bot_drawing.media import MAX_BYTES, MAX_PIXELS
 
 MODEL_REVISION = "790b0e92cefd2a0221451604e7831fe643ab7c4f"
 MODEL_SHA256 = "35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6"
@@ -36,8 +36,8 @@ def decide(scores: object) -> str:
 class AuditDecision:
     status: str
     image_sha256: str
-    model_revision: str = MODEL_REVISION
-    policy_version: str = POLICY_VERSION
+    model_revision: str | None = MODEL_REVISION
+    policy_version: str | None = POLICY_VERSION
     scores: dict | None = None
 
 
@@ -89,7 +89,7 @@ class WDAuditor:
             frames = getattr(original, "n_frames", 1)
             if ((original.format == "GIF" and not 2 <= frames <= 16)
                     or (original.format != "GIF" and frames != 1) or min(width, height) < 1
-                    or max(width, height) > 4096 or width * height > 8_000_000):
+                    or max(width, height) > 4096 or width * height > MAX_PIXELS):
                 raise ValueError("drawing_image_invalid")
             if original.format == "GIF" and width * height * frames > 16_000_000:
                 raise ValueError("drawing_image_invalid")

@@ -15,6 +15,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from al1s.adapters.postgres.meme_settings import QqConnection
 from al1s.adapters.postgres.quant_settings import QuantSettingsRepository
 from al1s.bot_ai.messages import is_sticker_collect
+from al1s.bot_drawing.commands import drawing_command_text
 from al1s.meme_workshop.contracts import RenderedImage, RenderInputs
 from al1s.meme_workshop.copied_mentions import CopiedMentionError, resolve_copied_targets
 from al1s.meme_workshop.images import decode_image
@@ -56,7 +57,7 @@ def _is_drawing_command(event: object) -> bool:
     body = "".join(part["data"].get("text", "") for part in parts
                    if isinstance(part, dict) and part.get("type") == "text"
                    and isinstance(part.get("data"), dict) and isinstance(part["data"].get("text"), str))
-    body = unicodedata.normalize("NFKC", body).strip()
+    body = unicodedata.normalize("NFKC", drawing_command_text(body, event.get("message_type"))).strip()
     return bool(re.match(r"^/(?:(?:wf|gpt|pp|p2p)[0-9]{0,9}|tag|help绘图|work)"
                          r"(?:\s|$)", body, re.IGNORECASE))
 
@@ -501,7 +502,7 @@ class QqWorker:
             for segment in event["message"] if isinstance(segment, dict)
             and segment.get("type") == "text" and isinstance(segment.get("data"), dict)
             and isinstance(segment["data"].get("text"), str))
-        parts = command_parts(body, words)
+        parts = command_parts(drawing_command_text(body, event.get("message_type")), words)
         return bool(parts and unicodedata.normalize("NFKC", parts[0]).casefold() in words)
 
     async def _run_quant(

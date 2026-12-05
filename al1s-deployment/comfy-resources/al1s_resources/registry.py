@@ -1,6 +1,7 @@
 import re
 import threading
 import time
+import weakref
 from uuid import UUID, uuid4
 
 
@@ -21,6 +22,7 @@ class ResourceRegistry:
         self._lock = threading.RLock()
         self._jobs, self._retention, self._pins, self._automatic = {}, {}, {}, {}
         self._resources, self._pin_resources = {}, {}
+        self._transient = weakref.WeakValueDictionary()
         self._activity_seq = 0
         self._idle_since = None
         self._last_reclaimed = None
@@ -158,11 +160,19 @@ class ResourceRegistry:
         if value is None:
             return False
         with self._lock:
+            if self._transient.get(id(value)) is value:
+                return True
             for entry in self._resources.values():
                 values = entry["value"] if isinstance(entry["value"], tuple) else (entry["value"],)
                 if any(item is value or getattr(item, "patcher", None) is value for item in values):
                     return True
             return False
+
+    def track_transient(self, prompt, value):
+        with self._lock:
+            self.require_started(prompt)
+            self._transient[id(value)] = value
+            return value
 
     def protect_owned(self):
         with self._lock:

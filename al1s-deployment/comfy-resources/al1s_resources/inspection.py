@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 from .safety import _not_link
 
 ASSET_KINDS = {"checkpoints", "loras", "vae", "text_encoders", "diffusion_models",
-               "upscale_models", "controlnet", "clip_vision"}
+               "upscale_models", "controlnet", "clip_vision", "model_patches"}
 _CORE_NODES = {"CheckpointLoaderSimple", "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly",
                "LoraLoader", "CLIPSetLastLayer", "CLIPTextEncode",
                "EmptyLatentImage", "KSampler", "VAEDecode", "VAEDecodeTiled", "VAEEncode",
@@ -20,6 +20,12 @@ _EXTRA_NODES = {"UpscaleModelLoader": "comfy_extras/nodes_upscale_model.py",
                 "SkipLayerGuidanceDiTSimple": "comfy_extras/nodes_slg.py",
                 "TemporalScoreRescaling": "comfy_extras/nodes_eps.py"}
 _CUSTOM_NODES = {
+    "AL1SPoseControl": ("custom_nodes/al1s_resources/pose_nodes.py",
+        "08efb218aeaaa3a58fd80750256876d0f1c9f651b589f44b70cd0c8821bbdb5d"),
+    "AL1SRegionCrop": ("custom_nodes/al1s_resources/nodes.py",
+        "e7897e86669c43c2906600f5426547f8314bab8e8e8d05e7594089bbbdaa41d4"),
+    "AL1SRegionStitch": ("custom_nodes/al1s_resources/nodes.py",
+        "e7897e86669c43c2906600f5426547f8314bab8e8e8d05e7594089bbbdaa41d4"),
     "ImageReceiver": ("custom_nodes/ComfyUI-Impact-Pack/modules/impact/impact_pack.py",
         "53552ac51c53275738e6e06b1fce1bc54434a048feec75a54676593ca5d59623"),
     "WD14Tagger|pysssss": ("custom_nodes/comfyui-wd14-tagger/wd14tagger.py",
@@ -30,6 +36,18 @@ _CUSTOM_NODES = {
         "6d1a3164c7a11458e8d1a8eb99cdbe26717b02e5425eb7260d599977f774c951"),
     "UltimateSDUpscale": ("custom_nodes/ComfyUI_UltimateSDUpscale/usdu_nodes.py",
         "24033f0ac7d28bd89a889cacdef17dfc325d82d5e5e5aa4210dd48afb4628571"),
+}
+_POSE_NATIVE_FILES = {
+    "comfy_extras/nodes_model_patch.py": "25e2e0ee146084f52ab34a39e3a4ab7ca5120acec7fe3007fcaeeca7ca463e39",
+    "custom_nodes/comfyui_controlnet_aux/node_wrappers/dwpose.py": "e6d7f9c5c1078291e3a2b0a0bc222e19067f883d3556dd0a3e1bc798f9e185f0",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/__init__.py": "25f8e088f870a9b7d64e2fdb77cac5ed3097a8533a7fe804454e6261ae9f5785",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/wholebody.py": "538782a7fb6a33e3621386aa2647dcf0161e9f0fcdf494a3ee35c890e6ebb2df",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/util.py": "cbca61587c806545a40b1e2a80c5bd39ed3db932232f1b20a95e5610e36351e0",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/types.py": "305af4f3520ec4bb027507da2feb125d877599a2c806582b825a6c9c4a0ab75d",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/body.py": "7e0d5a088398ddf2fdf6580eecf14197d05b6334b74a6e01c57b7484262ba835",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/dw_onnx/cv_ox_det.py": "920a09469d3d719ff032861e78c8a94b85a87521c0efd88bb4aaf9bd281b690f",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/dwpose/dw_onnx/cv_ox_pose.py": "bce5b21be13a6ae5d9404669ea26c2b5ca0d94efa6a18e28a33310a38044a140",
+    "custom_nodes/comfyui_controlnet_aux/src/custom_controlnet_aux/util.py": "bee0e5443e60a650bcdfffcb03512e95b7db64afa6d9c94fbf620afc879bdd11",
 }
 _ULTIMATE_FILES = {
     "__init__.py": "8b12e6c779d5b57e4b80fb72064301766d0769e95a7c2891cc37afc483b02d7c",
@@ -181,12 +199,24 @@ def inspect_dependencies(root, native_nodes, folder_paths, nodes, assets, *, cac
         if name == "UltimateSDUpscale":
             paths.update({"custom_nodes/ComfyUI_UltimateSDUpscale/" + path: digest
                           for path, digest in _ULTIMATE_FILES.items()})
-        if name == "AILab_QwenVL_Advanced":
+        if name in {"AILab_QwenVL_Advanced", "AL1SRegionCrop"}:
             paths.update({
+                "custom_nodes/ComfyUI-QwenVL/py/AILab_QwenVL.py": "b7b00977c6b8780f58b82bd1f4dc9675cf2a0e7516ac743023ff44cce1b1578f",
                 "custom_nodes/ComfyUI-QwenVL/AILab_Utils.py": "ce82e87245b10172f4f8e9fb7040f44f0894d7be365658fa70297dfa8f9b330f",
                 "custom_nodes/ComfyUI-QwenVL/hf_models.json": "ab0c675ed9e3dbcef537f05a764dfd6ce15186ff2d5134dcf99fafe8cbd4e2f4",
                 "custom_nodes/ComfyUI-QwenVL/system_prompts.json": "86922aaf0f0d3d7a19e622eb8aa35affc4c1b087a89d655bb285c03f9a67f430",
             })
+        if name == "AL1SRegionCrop":
+            paths["custom_nodes/al1s_resources/moss_nodes.py"] = "10149211acc7d136164aebea80ea11f353ca97920616d9ee4a1f8e9050410831"
+        if name == "AL1SPoseControl":
+            for native_name, relative in (("DWPreprocessor", "custom_nodes/comfyui_controlnet_aux/node_wrappers/dwpose.py"),
+                    ("ModelPatchLoader", "comfy_extras/nodes_model_patch.py"),
+                    ("QwenImageDiffsynthControlnet", "comfy_extras/nodes_model_patch.py")):
+                native = native_nodes.get(native_name)
+                source = inspect.getsourcefile(native) if native is not None else None
+                if not source or Path(source).resolve() != (root / relative).resolve():
+                    raise ValueError("resource_node_origin_invalid")
+            paths.update(_POSE_NATIVE_FILES)
     check_files(root, paths)
     if "WD14Tagger|pysssss" in nodes:
         module = inspect.getmodule(native_nodes["WD14Tagger|pysssss"])

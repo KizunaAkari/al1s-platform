@@ -13,9 +13,9 @@ from uuid import UUID, uuid4
 
 from PIL import Image
 
-from al1s.meme_workshop.images import MAX_BYTES, MAX_PIXELS
-
-MAX_IMAGE_DATA = 12 * 1024 * 1024
+MAX_BYTES = 16 * 1024 * 1024
+MAX_PIXELS = 4096 * 4096
+MAX_IMAGE_DATA = 4 * ((MAX_BYTES + 2) // 3) + 32
 _IMAGE_DATA = re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$")
 _FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 _REFERENCE = re.compile(r"^al1s-drawing/([0-9a-f-]{36})/(input\.(?:png|jpeg|webp)|output\.(?:png|gif)|intermediate\.png)$")

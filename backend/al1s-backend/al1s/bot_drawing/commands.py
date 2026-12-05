@@ -8,11 +8,24 @@ from PIL import Image
 
 from al1s.bot_drawing.contracts import DrawingCommand
 from al1s.meme_workshop.contracts import CommandSource
-from al1s.meme_workshop.images import MAX_BYTES, MAX_PIXELS
+from al1s.bot_drawing.media import MAX_BYTES, MAX_PIXELS
 from al1s.meme_workshop.media_fetch import read_media
 from al1s.meme_workshop.onebot import identity
 
 _MESSAGE_ID = re.compile(r"-?[0-9]{1,64}")
+_ONLINE_COMMAND = re.compile(r"/gpt([0-9]{0,9})", re.IGNORECASE)
+_MENTION_GAP = re.compile(r"[\s\u200b\ufeff]+")
+
+
+def drawing_command_text(text: str, message_type: str | None) -> str:
+    body = text.strip()
+    if message_type == "group" and body.startswith(("@", "＠")):
+        parts = _MENTION_GAP.split(body, maxsplit=1)
+        if len(parts) == 2 and parts[1] and unicodedata.normalize("NFKC", parts[0]).casefold() == "@yy":
+            command = parts[1].split(maxsplit=1)[0]
+            if _ONLINE_COMMAND.fullmatch(unicodedata.normalize("NFKC", command)):
+                return parts[1]
+    return body
 
 
 class DrawingParseError(ValueError):
@@ -63,13 +76,12 @@ def parse_drawing_event(event: object, self_id: str) -> DrawingCommand | None:
         else:
             unsupported = True
 
-    body = "".join(words).strip()
+    body = drawing_command_text("".join(words), kind)
     normalized = unicodedata.normalize("NFKC", body)
     words = body.split(maxsplit=1)
     workflow = (re.fullmatch(r"/wf([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
                 if words else None)
-    online = (re.fullmatch(r"/gpt([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
-              if words else None)
+    online = _ONLINE_COMMAND.fullmatch(unicodedata.normalize("NFKC", words[0])) if words else None
     tag = re.fullmatch(r"/tag", normalized, re.IGNORECASE)
     p2p = (re.fullmatch(r"/(?:pp|p2p)([0-9]{0,9})", unicodedata.normalize("NFKC", words[0]), re.IGNORECASE)
            if words else None)
@@ -160,15 +172,17 @@ async def resolve_reference(command: DrawingCommand, client) -> bytes | None:
     if reference is None:
         return None
 
-    body = await asyncio.wait_for(asyncio.to_thread(read_media, reference), timeout=6)
+    body = await asyncio.wait_for(asyncio.to_thread(
+        read_media, reference, max_bytes=MAX_BYTES, timeout_seconds=15), timeout=18)
     if not isinstance(body, bytes) or not body or len(body) > MAX_BYTES:
         raise ValueError("drawing_image_invalid")
     try:
         with Image.open(BytesIO(body), formats=["PNG", "JPEG", "WEBP"]) as image:
             width, height = image.size
-            if (getattr(image, "n_frames", 1) != 1 or min(width, height) < 1
-                    or max(width, height) > 4096 or width * height > MAX_PIXELS):
+            if getattr(image, "n_frames", 1) != 1 or min(width, height) < 1:
                 raise ValueError("drawing_image_invalid")
+            if max(width, height) > 4096 or width * height > MAX_PIXELS:
+                raise ValueError("drawing_image_dimensions_invalid")
             image.load()
     except (OSError, SyntaxError, Image.DecompressionBombError) as error:
         raise ValueError("drawing_image_invalid") from error

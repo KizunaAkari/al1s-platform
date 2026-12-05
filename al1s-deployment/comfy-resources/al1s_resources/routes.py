@@ -2,9 +2,9 @@ import asyncio
 import hmac
 import json
 
-from .safety import read_output, remove_output
+from .safety import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, read_output, remove_output
 
-ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v10"
+ADAPTER_VERSION = "comfy-0.43-bb878b9-al1s-v12"
 MAX_REQUEST = 320 * 1024
 
 
@@ -87,7 +87,8 @@ def build_handlers(registry, queue, scheduler, *, token, web, output_root, inspe
     @endpoint
     async def state(_request):
         return {**registry.state(), **metrics(), "adapter": ADAPTER_VERSION,
-                "intermediate_image": True, "release_status": scheduler.last_status}
+                "intermediate_image": True, "image_bytes": MAX_IMAGE_BYTES, "image_pixels": MAX_IMAGE_PIXELS,
+                "release_status": scheduler.last_status}
 
     @endpoint
     async def inspect(request):
@@ -280,7 +281,7 @@ def build_handlers(registry, queue, scheduler, *, token, web, output_root, inspe
                     row["operation"] != "draw" or not _captures_intermediate(queue, prompt)):
                 raise ValueError("resource_output_invalid")
             body = await asyncio.to_thread(read_output, output_root, prompt, request.query.get("filename", ""),
-                                           max_bytes=8 * 1024 * 1024)
+                                           max_bytes=MAX_IMAGE_BYTES)
             return web.Response(body=body, content_type="image/png")
         except (ValueError, OSError):
             return web.json_response({"error": "resource_output_invalid"}, status=409)

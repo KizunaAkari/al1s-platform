@@ -44,6 +44,24 @@ def test_shortcut_is_literal_outside_new_two_stage_input():
         assert split_stage_prompt("keep/2sharpen", **options) is None
 
 
+def test_only_connected_nonzero_optional_loader_can_supply_trigger_words():
+    from al1s.bot_drawing.workflow import active_refinement_lora
+    slot = "al1s_refine_lora"
+    encoders = {"secondary_positive": {"node_id": "pos"}, "secondary_negative": {"node_id": "neg"}}
+    loader = {"class_type": "LoraLoader", "inputs": {"lora_name": "ribbon.safetensors", "strength_model": 0, "strength_clip": 0.6}}
+    graph = {slot: loader, "pos": {"class_type": "CLIPTextEncode", "inputs": {"clip": [slot, 1]}},
+        "neg": {"class_type": "CLIPTextEncode", "inputs": {"clip": [slot, 1]}},
+        "sampler": {"class_type": "KSampler", "inputs": {"positive": ["pos", 0], "negative": ["neg", 0], "model": [slot, 0]}}}
+    assert active_refinement_lora(graph, encoders) == "ribbon.safetensors"
+    loader["inputs"]["strength_clip"] = 0
+    assert active_refinement_lora(graph, encoders) is None
+    loader["inputs"]["strength_model"] = 0.6
+    graph["sampler"]["inputs"]["model"] = ["base", 0]
+    assert active_refinement_lora(graph, encoders) is None
+    del graph[slot]
+    assert active_refinement_lora(graph, encoders) is None
+
+
 @pytest.mark.parametrize("refine", ["让伞面更蓝，线条更清楚", "blue umbrella, clean linework", "正面：蓝伞"])
 def test_staged_expansion_generates_only_the_refinement(refine):
     edit = "只把伞面改成蓝色，保留服装、脸和姿势。"
@@ -94,6 +112,47 @@ def test_refinement_failure_stops_before_sampling():
     repo.finish_prompt_expansion.assert_not_called()
 
 
+def test_prompt_generation_and_connection_check_use_separate_response_deadlines(monkeypatch):
+    from al1s.bot_drawing.contracts import PromptIntent
+
+    repo = Mock()
+    repo.prompt_credentials.return_value = (SimpleNamespace(adapter_kind="fixture", model_id="fixture"), "fixture")
+    repo.list_prompt_models.return_value = {"items": [{"id": "profile", "revision": 1}]}
+    provider = SimpleNamespace(generate=AsyncMock(side_effect=[
+        {"text": '{"positive":"blue scarf","negative":""}'}, {"text": "OK"}]))
+    model = DrawingPromptModel(repo, client_factory=lambda *_: object(), provider_factory=lambda *_: provider)
+    timer = AsyncMock(wraps=asyncio.wait_for)
+    monkeypatch.setattr(asyncio, "wait_for", timer)
+    asyncio.run(model.expand_drawing("service", "profile", 1, "蓝围巾", PromptIntent(mode="wish"),
+                                     workflow_name="串联", aliases=[], refinement=True))
+    assert asyncio.run(model.test_model("service", "profile"))["state"] == "success"
+    assert [call.kwargs["timeout"] for call in timer.await_args_list] == [30, 15]
+    assert provider.generate.await_count == 2
+
+
+@pytest.mark.parametrize("shared_negative", ["", "模糊"])
+def test_edit_expansion_requests_actions_and_preservation_in_positive(shared_negative):
+    from al1s.bot_drawing.contracts import PromptIntent
+    from al1s.bot_drawing.prompt_model import QWEN_EDIT_GUIDANCE, local_prompt_guidance
+
+    repo = Mock()
+    repo.prompt_credentials.return_value = (object(), "fixture")
+    model = DrawingPromptModel(repo)
+    edit = "去掉水印，保留背景"
+    generated = {"positive": edit, "negative": ""}
+    model._generate = AsyncMock(return_value={"text": json.dumps(generated)})
+    single_edit = SimpleNamespace(kind="image_edit", source_graph={}, bindings=SimpleNamespace(secondary_positive=None))
+    assert local_prompt_guidance(single_edit) == QWEN_EDIT_GUIDANCE
+    result = asyncio.run(model.expand_drawing("service", "profile", 1, edit,
+        PromptIntent(mode="wish", negative=shared_negative), workflow_name="参考图编辑",
+        aliases=[], guidance=QWEN_EDIT_GUIDANCE))
+    _, _, system, messages = model._generate.await_args.args
+    assert "完整写在 positive" in system and "否则返回空字符串" in system
+    assert "明确不要或排除的条件放入负面" not in system
+    assert json.loads(messages[0]["content"])["text"] == edit
+    assert result == (edit, shared_negative, generated)
+
+
 @pytest.mark.parametrize(("kind", "node", "encoder", "second", "hint"), [
     ("image_edit", "TextEncodeQwenImage21", "", True, "两段共用"),
     ("image_edit", "TextEncodeQwenImage21", "", False, "给 Qwen 图像编辑"),
@@ -122,3 +181,78 @@ def test_plain_wish_uses_the_pinned_workflow_and_expands_once(kind, node, encode
         assert hint in model.expand_drawing.await_args.kwargs["guidance"]
         repo.get_workflow.assert_called_once_with("service", "preset", 2)
     repo.finish_prompt_expansion.assert_called_once_with("task", "profile", 2, "warm sunset", "", None)
+
+@pytest.fixture
+def refine_model():
+    from al1s.bot_drawing.contracts import PromptIntent
+    from al1s.bot_drawing.prompt_model import QWEN_EDIT_GUIDANCE
+
+    repo = Mock()
+    repo.prompt_credentials.return_value = (object(), "fixture")
+    model = DrawingPromptModel(repo)
+    def run(source, outputs, *, refinement=True, negative=""):
+        model._generate = AsyncMock(side_effect=[
+            {"text": json.dumps({"positive": pos, "negative": neg}, ensure_ascii=False)} for pos, neg in outputs])
+        return asyncio.run(model.expand_drawing("svc", "profile", 1, source,
+            PromptIntent(mode="wish", negative=negative), workflow_name="chain", aliases=[],
+            refinement=refinement, guidance="" if refinement else QWEN_EDIT_GUIDANCE))
+    return model, run
+
+
+@pytest.mark.parametrize("echo", [" 把围巾换成蓝色, 保留瞳色。", "masterpiece, best quality, 把围巾换成蓝色，保留瞳色"])
+def test_second_stage_chinese_echo_gets_one_correction_before_assembly(refine_model, echo):
+    model, run = refine_model
+    source = "把围巾换成蓝色，保留瞳色"
+    translated = "blue scarf, original eye color"
+    assert run(source, [(echo, ""), (translated, "")], negative="水印") == (
+        translated, "水印", {"positive": translated, "negative": ""})
+    first, retry = model._generate.await_args_list
+    assert "直接照抄" not in first.args[2] and "直接照抄" in retry.args[2]
+    assert first.args[3] == retry.args[3] and json.loads(retry.args[3][0]["content"])["text"] == source
+    assert first.kwargs == retry.kwargs == {"timeout": 30, "json_output": True}
+
+
+@pytest.mark.parametrize("correction", [
+    ("将围巾染成蓝色", ""), ("masterpiece, best quality, 把围巾改蓝", ""),
+    ('"把围巾改蓝"', ""), ("blue scarf", "不要改变原来的颜色"),
+])
+def test_failed_english_correction_cannot_reach_sampling(refine_model, correction):
+    _, run = refine_model
+    with pytest.raises(ValueError, match="^drawing_refinement_not_english$"):
+        run("把围巾改蓝", [("把围巾改蓝", ""), correction])
+
+
+@pytest.mark.parametrize(("source", "output", "is_refine"), [
+    ("保留原图颜色", "保留原图颜色", False),
+    ("blue scarf, winter light", "blue scarf, winter light", True),
+    ("画砂狼白子站在车站", "砂狼白子, standing at a station", True),
+    ('让招牌写上“春日市集”', 'a sign reading "春日市集"', True),
+    ('“春日市集”', '“春日市集”', True),
+])
+def test_no_correction_for_edit_english_or_preserved_text(refine_model, source, output, is_refine):
+    model, run = refine_model
+    assert run(source, [(output, "")], refinement=is_refine)[0] == output
+    model._generate.assert_awaited_once()
+
+
+def test_correction_accepts_supplied_name_and_literal(refine_model):
+    model, run = refine_model
+    source = '砂狼白子举着写有“欢迎光临”的牌子'
+    corrected = '"砂狼白子" holding a sign reading "欢迎光临"'
+    assert run(source, [(source, ""), (corrected, "")])[0] == corrected
+    assert model._generate.await_count == 2
+
+
+def test_routed_failure_keeps_ready_first_stage_and_does_not_store_chinese_refinement(refine_model):
+    model, _ = refine_model
+    repo = model.repository
+    repo.begin_prompt_expansion.return_value = {"edit": {"positive": "保留背景"},
+                                               "refine": {"input": "改成蓝色", "positive": None}}
+    repo.task_for_worker.return_value = dict(service_id="svc", prompt_workflow_name="chain",
+        prompt_profile_id="profile", prompt_profile_revision=1)
+    model._generate = AsyncMock(return_value={"text": '{"positive":"改成蓝色","negative":""}'})
+    runner = SimpleNamespace(repository=repo, prompt_model=model, _fail_unsubmitted=AsyncMock())
+    asyncio.run(DrawingTaskRunner._expand_prompt(runner, "task"))
+    assert model._generate.await_count == 2
+    repo.finish_stage_prompt.assert_not_called()
+    runner._fail_unsubmitted.assert_awaited_once_with("task", "drawing_refinement_not_english")

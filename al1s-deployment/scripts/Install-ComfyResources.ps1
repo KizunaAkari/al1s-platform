@@ -8,7 +8,7 @@ $root = (Resolve-Path -LiteralPath $ComfyRoot).Path
 $customNodes = Join-Path $root 'custom_nodes'
 $source = Join-Path $PSScriptRoot '..\comfy-resources\al1s_resources'
 $target = Join-Path $customNodes 'al1s_resources'
-$files = @('__init__.py', 'bootstrap.py', 'cache.py', 'guard.py', 'inspection.py', 'moss_nodes.py',
+$files = @('__init__.py', 'bootstrap.py', 'cache.py', 'guard.py', 'inspection.py', 'moss_nodes.py', 'pose_nodes.py',
            'nodes.py', 'registry.py', 'routes.py', 'safety.py', 'scheduler.py')
 $core = @{
     'main.py' = 'baaa16d69ee78e08c490eeec20bf27c56b746c070f76cc05b4aa13cbc616bcef'

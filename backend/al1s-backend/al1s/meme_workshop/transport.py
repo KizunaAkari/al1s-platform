@@ -60,8 +60,11 @@ class MemeBackendClient:
                 raise ValueError("meme_backend_role_mismatch")
             if 300 <= response.status < 400:
                 raise ValueError("meme_backend_redirect_rejected")
-            encoded = response.read(8 * 1024 * 1024 + 1)
-            if len(encoded) > 8 * 1024 * 1024:
+            drawing_image = (self._role == "qq" and method == "GET" and re.fullmatch(
+                r"/api/v1/bots/ai/drawing/[0-9a-fA-F-]{36}/tasks/[0-9a-fA-F-]{36}/(?:image|intermediate-image)", path))
+            limit = (16 if drawing_image else 8) * 1024 * 1024
+            encoded = response.read(limit + 1)
+            if len(encoded) > limit:
                 raise ValueError("meme_backend_response_too_large")
             media_type = response.getheader("Content-Type", "application/json")
             if len(media_type) > 128 or "\r" in media_type or "\n" in media_type:

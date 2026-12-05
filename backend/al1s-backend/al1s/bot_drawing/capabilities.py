@@ -8,6 +8,12 @@ def _field(kind, bind=None, asset=None):
 
 
 _POLICIES = {
+    "AL1SRegionCrop": ("nodes", ("IMAGE", "AL1S_REGION"), {"image": _field("IMAGE")}),
+    "AL1SRegionStitch": ("nodes", ("IMAGE",), {
+        "original": _field("IMAGE"), "edited": _field("IMAGE"), "region": _field("AL1S_REGION")}),
+    "AL1SPoseControl": ("nodes", ("MODEL",), {
+        "model": _field("MODEL"), "vae": _field("VAE"), "image": _field("IMAGE"),
+        "control_model_name": _field("STRING", asset="model_patches"), "strength": _field("FLOAT")}),
     "CheckpointLoaderSimple": ("nodes", ("MODEL", "CLIP", "VAE"), {
         "ckpt_name": _field("STRING", asset="checkpoints")}),
     "UNETLoader": ("nodes", ("MODEL",), {
@@ -94,8 +100,12 @@ _V7 = "comfy-0.43-bb878b9-al1s-v7"
 _V8 = "comfy-0.43-bb878b9-al1s-v8"
 _V9 = "comfy-0.43-bb878b9-al1s-v9"
 _V10 = "comfy-0.43-bb878b9-al1s-v10"
+_V11 = "comfy-0.43-bb878b9-al1s-v11"
+_V12 = "comfy-0.43-bb878b9-al1s-v12"
 _V9_NODES = frozenset({"LatentUpscaleBy", "ImageScaleBy", "UltimateSDUpscale"})
-_LEGACY_V8_NODES = frozenset(_POLICIES) - _V9_NODES
+_V11_NODES = frozenset({"AL1SRegionCrop", "AL1SRegionStitch"})
+_V12_NODES = frozenset({"AL1SPoseControl"})
+_LEGACY_V8_NODES = frozenset(_POLICIES) - _V9_NODES - _V11_NODES - _V12_NODES
 _LEGACY_V6_NODES = _LEGACY_V5_NODES | frozenset({
     "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly", "SkipLayerGuidanceDiTSimple",
     "TemporalScoreRescaling", "EmptyFlux2LatentImage",
@@ -106,7 +116,17 @@ def compatible_inspection(result: dict, expected_adapter: str, nodes: list[str])
     actual = result.get("adapter")
     if actual == expected_adapter:
         return result
-    if actual == _V10 and expected_adapter == _V9 and set(nodes) <= _POLICIES.keys():
+    if actual == _V12:
+        if set(nodes) & _V12_NODES:
+            raise ValueError("drawing_dependency_changed")
+        if expected_adapter == _V11:
+            return {**result, "adapter": expected_adapter}
+        actual = _V11
+    if actual == _V11 and expected_adapter == _V10 and not set(nodes) & _V11_NODES:
+        return {**result, "adapter": expected_adapter}
+    if actual == _V11:
+        actual = _V10
+    if actual == _V10 and expected_adapter == _V9 and set(nodes) <= (_POLICIES.keys() - _V11_NODES - _V12_NODES):
         return {**result, "adapter": expected_adapter}
     if actual == _V10:
         actual = _V9  # v10 retains every v9 node and encoder mode.
@@ -176,7 +196,11 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         raise ValueError("drawing_node_schema_invalid")
     result = {}
     for name in dict.fromkeys(class_types):
-        if name in _V9_NODES and adapter_version not in {_V9, _V10}:
+        if name in _V12_NODES and adapter_version != _V12:
+            raise ValueError("drawing_node_unsupported")
+        if name in _V11_NODES and adapter_version not in {_V11, _V12}:
+            raise ValueError("drawing_node_unsupported")
+        if name in _V9_NODES and adapter_version not in {_V9, _V10, _V11, _V12}:
             raise ValueError("drawing_node_unsupported")
         policy = _POLICIES.get(name)
         if policy is None:
@@ -189,7 +213,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         required = inputs.get("required") if isinstance(inputs, dict) else None
         actual_outputs = node.get("output")
         if name == "TextEncodeQwenImage21":
-            if adapter_version not in {_V7, _V8, _V9, _V10} or not isinstance(inputs, dict):
+            if adapter_version not in {_V7, _V8, _V9, _V10, _V11, _V12} or not isinstance(inputs, dict):
                 raise ValueError("drawing_node_unsupported")
             required = _qwen_single_image_inputs(inputs)
         if (not isinstance(required, dict) or set(required) != set(fields)
@@ -200,7 +224,7 @@ def build_capabilities(object_info: dict, class_types: list[str], *, adapter_ver
         if name in {"UNETLoader", "CLIPLoader"}:
             field = "weight_dtype" if name == "UNETLoader" else "type"
             allowed = (("default",) if name == "UNETLoader" else
-                       ("moss_image", "qwen_image", "krea2") if adapter_version == _V10 else
+                       ("moss_image", "qwen_image", "krea2") if adapter_version in {_V10, _V11, _V12} else
                        ("moss_image", "qwen_image") if adapter_version in {_V7, _V8, _V9}
                        else ("moss_image",))
             if field_caps[field].choices is None or not set(allowed) <= set(field_caps[field].choices):

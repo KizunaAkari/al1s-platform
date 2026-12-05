@@ -1,13 +1,18 @@
 def build_moss_nodes(registry, native_nodes, *, common, schema, check, cached, asset_hash, cache_key):
     result = {}
 
+    def region_schema(node):
+        value = schema(node)
+        value.setdefault("optional", {})["region_ready"] = ("AL1S_REGION",)
+        return value
+
     native = native_nodes.get("UNETLoader")
     if native is not None:
         class UNet(common):
             RETURN_TYPES = ("MODEL",)
             @classmethod
-            def INPUT_TYPES(cls): return schema(native)
-            def process(self, unet_name, weight_dtype, al1s_prompt_id):
+            def INPUT_TYPES(cls): return region_schema(native)
+            def process(self, unet_name, weight_dtype, al1s_prompt_id, region_ready=None):
                 check(al1s_prompt_id)
                 if weight_dtype != "default":
                     raise ValueError("resource_model_type_invalid")
@@ -21,8 +26,8 @@ def build_moss_nodes(registry, native_nodes, *, common, schema, check, cached, a
         class Clip(common):
             RETURN_TYPES = ("CLIP",)
             @classmethod
-            def INPUT_TYPES(cls): return schema(native_clip)
-            def process(self, clip_name, type, al1s_prompt_id, device="default"):
+            def INPUT_TYPES(cls): return region_schema(native_clip)
+            def process(self, clip_name, type, al1s_prompt_id, device="default", region_ready=None):
                 check(al1s_prompt_id)
                 if type not in {"moss_image", "qwen_image", "krea2"} or device != "default":
                     raise ValueError("resource_model_type_invalid")
@@ -36,8 +41,8 @@ def build_moss_nodes(registry, native_nodes, *, common, schema, check, cached, a
         class Vae(common):
             RETURN_TYPES = ("VAE",)
             @classmethod
-            def INPUT_TYPES(cls): return schema(native_vae)
-            def process(self, vae_name, al1s_prompt_id):
+            def INPUT_TYPES(cls): return region_schema(native_vae)
+            def process(self, vae_name, al1s_prompt_id, region_ready=None):
                 check(al1s_prompt_id)
                 digest = asset_hash(al1s_prompt_id, "vae", vae_name)
                 return cached(al1s_prompt_id, cache_key("vae", digest), lambda: native_vae().load_vae(vae_name))

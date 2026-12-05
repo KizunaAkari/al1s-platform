@@ -33,15 +33,25 @@ _TAG_PART = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_ .'-]{0,79}|"
 _TAG_MARKER = re.compile(r"(?:\([^()]+:\s*[0-9]+(?:\.[0-9]+)?\)|<lora:|\b[0-9]+(?:girl|boy|woman|man)s?\b)", re.IGNORECASE)
 
 
+class DrawingInputError(ValueError):
+    def __init__(self, code: str, reason: str):
+        super().__init__(code)
+        self.reason = reason
+
+
 def _json(raw: str, fields: set[str], error: str) -> dict:
-    if not isinstance(raw, str) or len(raw) > 8192:
-        raise ValueError(error)
+    if not isinstance(raw, str):
+        raise DrawingInputError(error, "not_text")
+    if len(raw) > 8192:
+        raise DrawingInputError(error, "response_too_long")
     try:
         data = json.loads(raw)
     except (ValueError, TypeError) as exc:
-        raise ValueError(error) from exc
-    if not isinstance(data, dict) or set(data) != fields:
-        raise ValueError(error)
+        raise DrawingInputError(error, "invalid_json") from exc
+    if not isinstance(data, dict):
+        raise DrawingInputError(error, "not_object")
+    if set(data) != fields:
+        raise DrawingInputError(error, "field_mismatch")
     return data
 
 
@@ -235,15 +245,18 @@ def decode_interpretation(raw: str, user_text: str, aliases: list[str]) -> Promp
 def decode_wish(raw: str, required_negative: str = "") -> tuple[str, str]:
     data = _json(raw, {"positive", "negative"}, "drawing_wish_invalid")
     positive, negative = data["positive"], data["negative"]
-    if (not isinstance(positive, str) or not isinstance(negative, str)
-            or not positive.strip() or len(positive) + len(negative) > 2000
-            or "<lora" in positive.casefold() or "<lora" in negative.casefold()
-            or _LORA_WORD.search(positive) or _LORA_WORD.search(negative)
-            or not isinstance(required_negative, str)):
-        raise ValueError("drawing_wish_invalid")
+    if not isinstance(positive, str) or not isinstance(negative, str) or not isinstance(required_negative, str):
+        raise DrawingInputError("drawing_wish_invalid", "field_type")
+    if not positive.strip():
+        raise DrawingInputError("drawing_wish_invalid", "positive_empty")
+    if len(positive) + len(negative) > 2000:
+        raise DrawingInputError("drawing_wish_invalid", "description_too_long")
+    if ("<lora" in positive.casefold() or "<lora" in negative.casefold()
+            or _LORA_WORD.search(positive) or _LORA_WORD.search(negative)):
+        raise DrawingInputError("drawing_wish_invalid", "lora_in_response")
     positive, negative, required_negative = positive.strip(), negative.strip(), required_negative.strip()
     if required_negative and required_negative not in negative:
         negative = ", ".join(value for value in (negative, required_negative) if value)
     if len(positive) + len(negative) > 2000:
-        raise ValueError("drawing_wish_invalid")
+        raise DrawingInputError("drawing_wish_invalid", "description_too_long")
     return positive, negative

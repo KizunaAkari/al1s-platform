@@ -1,7 +1,11 @@
 import asyncio
 import hashlib
+import json
+import logging
 import os
+import re
 import stat
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -9,7 +13,52 @@ from pathlib import Path
 
 from al1s.bot_ai.contracts import AiEnvelope
 from al1s.bot_ai.media import audio_duration
-from al1s.meme_workshop.images import MAX_BYTES, decode_image
+from al1s.meme_workshop.images import MAX_BYTES, MAX_PIXELS, decode_image
+
+
+def _send_event(request_id, kind, event, *, warning=False, error=None, **fields):
+    identity = str(request_id)
+    record = {"event": event, "level": "warning" if warning else "info", "component": "qq_delivery",
+              "task_id": identity if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", identity) else "unknown",
+              "kind": kind if kind in {"notice", "result"} else "unknown", **fields}
+    if error is not None:
+        name = type(error).__name__
+        record["exception"] = name if re.fullmatch(r"[A-Za-z0-9_]{1,80}", name) else "unknown"
+        detail = getattr(error, "diagnostic", None)
+        if isinstance(detail, dict):
+            allowed = {"layer": {"qq_gateway", "qq_response"},
+                       "reason": {"http_error", "transport_unknown", "response_too_large", "invalid_response",
+                                  "rejected", "receipt_missing"},
+                       "network_reason": {"timeout", "dns", "tls", "connection_refused", "network"},
+                       "gateway_status": {"ok", "failed", "async", "invalid"}}
+            for key, choices in allowed.items():
+                value = detail.get(key)
+                if isinstance(value, str) and value in choices:
+                    record[key] = value
+            for key in ("retcode", "http_status"):
+                value = detail.get(key)
+                if type(value) is int and -(2 ** 31) <= value < 2 ** 31:
+                    record[key] = value
+        elif isinstance(error, ValueError) and str(error) in {
+                "onebot_operation_unknown", "onebot_operation_rejected", "onebot_receipt_unknown"}:
+            record["layer"] = "qq_gateway" if str(error) == "onebot_operation_unknown" else "qq_response"
+            record["reason"] = {"onebot_operation_unknown": "transport_unknown",
+                                "onebot_operation_rejected": "rejected",
+                                "onebot_receipt_unknown": "receipt_missing"}[str(error)]
+    logging.getLogger(__name__).log(logging.WARNING if warning else logging.INFO,
+                                    json.dumps(record, ensure_ascii=True, separators=(",", ":")))
+
+
+def _late_send_event(request_id, kind, task):
+    if task.cancelled():
+        _send_event(request_id, kind, "drawing_qq_late_result", warning=True, outcome="cancelled")
+        return
+    try:
+        value = task.result()
+        outcome = "receipt_received" if isinstance(value, tuple) and value[0] == "sent" else "not_sent"
+        _send_event(request_id, kind, "drawing_qq_late_result", outcome=outcome)
+    except Exception as error:
+        _send_event(request_id, kind, "drawing_qq_late_result", warning=True, outcome="failed", error=error)
 
 
 class AiSender:
@@ -23,7 +72,8 @@ class AiSender:
         self._next_send: dict[object, float] = {}
         self._slots = asyncio.Semaphore(16)
 
-    def _read_media(self, request_id, reference: str, kind: str, media_root: Path | None = None) -> bytes:
+    def _read_media(self, request_id, reference: str, kind: str, media_root: Path | None = None,
+                    image_max_bytes: int = MAX_BYTES, image_max_pixels: int = MAX_PIXELS) -> bytes:
         root = Path(media_root).resolve() if media_root is not None else self.media_root
         directory = root / str(request_id)
         if directory.is_symlink() or directory.resolve().parent != root:
@@ -31,21 +81,23 @@ class AiSender:
         path = Path(reference).resolve()
         if not path.is_relative_to(directory.resolve()) or not path.is_file():
             raise ValueError("ai_output_path_invalid")
+        limit = image_max_bytes if kind == "image" else MAX_BYTES
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(descriptor, "rb") as file:
             info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
                 raise ValueError("ai_output_media_invalid")
-            body = file.read(MAX_BYTES + 1)
-        if not body or len(body) > MAX_BYTES:
+            body = file.read(limit + 1)
+        if not body or len(body) > limit:
             raise ValueError("ai_output_media_invalid")
         if kind == "image":
-            decode_image(body)
+            decode_image(body, max_bytes=limit, max_pixels=image_max_pixels)
         elif not 0 < self.probe(path) <= 60:
             raise ValueError("ai_output_audio_duration")
         return body
 
-    def _prepare(self, request: AiEnvelope, parts: list[dict], media_root: Path | None = None) -> list[dict]:
+    def _prepare(self, request: AiEnvelope, parts: list[dict], media_root: Path | None = None,
+                 image_max_bytes: int = MAX_BYTES, image_max_pixels: int = MAX_PIXELS) -> list[dict]:
         if sum(p.get("type") == "image" for p in parts) > 1 or sum(
                 p.get("type") == "record" for p in parts) > 1:
             raise ValueError("ai_output_count_invalid")
@@ -63,7 +115,8 @@ class AiSender:
                     result.append({"type": "text", "text": text[index:index + 1000]})
             elif kind in {"image", "record"} and isinstance(part.get("media_ref"), str):
                 try:
-                    body = self._read_media(request.request_id, part["media_ref"], kind, media_root)
+                    body = self._read_media(request.request_id, part["media_ref"], kind, media_root,
+                                            image_max_bytes, image_max_pixels)
                 except (OSError, ValueError):
                     if kind != "record":
                         raise
@@ -95,10 +148,11 @@ class AiSender:
                    is_active: Callable[[], bool] | None = None,
                    image_allowed: Callable[[str], bool] | None = None,
                    fallback_text: str = "", receipt_repository=None, receipt_kind: str | None = None,
-                   media_root: Path | None = None, prepared_image_guard=None) -> dict:
+                   media_root: Path | None = None, prepared_image_guard=None,
+                   image_max_bytes: int = MAX_BYTES, image_max_pixels: int = MAX_PIXELS) -> dict:
         if receipt_repository is not None:
             return await self._send_receipted(request, sequence, parts, client, receipt_repository,
-                receipt_kind, media_root, is_active, prepared_image_guard)
+                receipt_kind, media_root, is_active, prepared_image_guard, image_max_bytes, image_max_pixels)
         if sequence != 0 or self._slots.locked():
             return {"status": "busy", "code": "ai_output_busy"}
         async with self._slots:
@@ -182,21 +236,30 @@ class AiSender:
                     "sent_media": sent_media}
 
     async def _send_receipted(self, request, sequence, parts, client, repository, kind, media_root,
-                              is_active, image_guard):
+                              is_active, image_guard, image_max_bytes, image_max_pixels):
+        started = time.monotonic()
         if sequence != 0 or kind not in {"notice", "result"} or self._slots.locked():
+            _send_event(request.request_id, kind, "drawing_qq_send_failed", warning=True, reason="queue_busy")
             return {"status": "busy", "code": "ai_output_busy"}
         async with self._slots:
             try:
-                prepared = await asyncio.to_thread(self._prepare, request, parts, media_root)
-            except (ValueError, OSError):
+                prepared = await asyncio.to_thread(self._prepare, request, parts, media_root,
+                                                   image_max_bytes, image_max_pixels)
+            except (ValueError, OSError) as error:
+                _send_event(request.request_id, kind, "drawing_qq_send_failed", warning=True,
+                            reason="media_prepare_failed", error=error)
                 return {"status": "failed", "code": "ai_output_invalid"}
             if not await asyncio.to_thread(repository.allowed, request.service_id, request.source, request.config_version):
+                _send_event(request.request_id, kind, "drawing_qq_send_failed", warning=True, reason="scope_revoked")
                 return {"status": "denied", "code": "ai_scope_revoked"}
             if is_active is not None and not is_active():
+                _send_event(request.request_id, kind, "drawing_qq_send_failed", warning=True, reason="request_cancelled")
                 return {"status": "denied", "code": "ai_request_cancelled"}
             if not await asyncio.to_thread(repository.start_send, request.request_id, kind):
+                _send_event(request.request_id, kind, "drawing_qq_send_unknown", warning=True, reason="already_started")
                 return {"status": "unknown", "code": "ai_send_already_started"}
             status, code, count, task, receipt = "failed", None, 0, None, None
+            reason, failure = "not_sent", None
             lock, acquired = self._locks[request.service_id], False
             try:
                 await asyncio.wait_for(lock.acquire(), timeout=self.queue_timeout)
@@ -204,10 +267,12 @@ class AiSender:
                 delay = max(0, self._next_send.get(request.service_id, 0) - asyncio.get_running_loop().time())
                 remaining = (request.deadline - datetime.now(UTC)).total_seconds()
                 if delay + self.send_timeout > min(remaining, self.queue_timeout):
+                    reason = "queue_deadline"
                     return {"status": "failed", "code": "ai_output_expired"}
                 if delay:
                     await asyncio.sleep(delay)
                 if not await asyncio.to_thread(repository.allowed, request.service_id, request.source, request.config_version):
+                    reason = "scope_revoked"
                     return {"status": "denied", "code": "ai_scope_revoked"}
 
                 def send_if_safe():
@@ -223,7 +288,8 @@ class AiSender:
                             return "recheck"
                     if not repository.mark_transport_started(request.request_id, kind, digest):
                         return "recheck"
-                    delivered = client.send_segments(request.source, prepared, quote=kind != "notice")
+                    options = {"max_image_bytes": image_max_bytes} if image and len(image["body"]) > MAX_BYTES else {}
+                    delivered = client.send_segments(request.source, prepared, quote=kind != "notice", **options)
                     if not isinstance(delivered, (str, int)) or isinstance(delivered, bool) or not str(delivered):
                         raise ValueError("onebot_receipt_unknown")
                     return "sent", str(delivered)
@@ -236,22 +302,40 @@ class AiSender:
                 result = await asyncio.wait_for(asyncio.shield(task), timeout=self.send_timeout)
                 if isinstance(result, tuple) and result[0] == "sent":
                     status, count, receipt = "sent", 1, result[1]
+                    reason = "receipt_received"
                 elif result == "recheck":
                     code = "audit_recheck_required"
+                    reason = "audit_recheck"
+                else:
+                    reason = "request_cancelled"
             except asyncio.CancelledError:
                 status = "unknown" if task is not None else "failed"
+                reason = "cancelled_after_dispatch" if task is not None else "cancelled_before_dispatch"
+                if task is not None and not task.done():
+                    task.add_done_callback(lambda done: _late_send_event(request.request_id, kind, done))
                 raise
             except TimeoutError:
                 status = "unknown" if task is not None else "failed"
-            except Exception:
+                reason = "receipt_timeout" if task is not None else "queue_timeout"
+                if task is not None and not task.done():
+                    task.add_done_callback(lambda done: _late_send_event(request.request_id, kind, done))
+            except Exception as error:
                 status = "unknown" if task is not None else "failed"
+                reason, failure = "gateway_or_response_error", error
             finally:
                 if acquired:
                     if task is not None and not task.done():
                         task.add_done_callback(lambda _done: lock.release())
                     else:
                         lock.release()
-                await asyncio.shield(asyncio.to_thread(repository.finish_send, request.request_id, kind, status, count, receipt))
+                try:
+                    await asyncio.shield(asyncio.to_thread(repository.finish_send, request.request_id, kind, status, count, receipt))
+                except Exception as error:
+                    _send_event(request.request_id, kind, "drawing_qq_receipt_store_failed", warning=True, error=error)
+                    raise
+                _send_event(request.request_id, kind, "drawing_qq_send_finished", warning=status != "sent",
+                            outcome=status, reason=reason, elapsed_ms=round((time.monotonic() - started) * 1000),
+                            receipt_present=bool(receipt), error=failure)
             result = {"status": status, "sent_count": count,
                       "sent_media": [part["media_ref"] for part in prepared if count and part["type"] == "image"]}
             if code:

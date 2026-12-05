@@ -31,7 +31,7 @@ def permitted_media_url(url: str) -> bool:
         return False
 
 
-def read_media(url: str) -> bytes:
+def read_media(url: str, *, max_bytes: int = MAX_BYTES, timeout_seconds: float = 5) -> bytes:
     if not permitted_media_url(url):
         raise ValueError("meme_media_source_rejected")
     proxy = os.environ.get("AL1S_BOT_HTTP_PROXY", "").strip()
@@ -39,11 +39,11 @@ def read_media(url: str) -> bytes:
     try:
         with build_opener(ProxyHandler(proxies), NoRedirect()).open(
             Request(url, headers={"User-Agent": "AL1S-Meme/1"}),
-            timeout=5,
+            timeout=timeout_seconds,
         ) as response:
-            body = bytes(response.read(MAX_BYTES + 1))
+            body = bytes(response.read(max_bytes + 1))
     except (OSError, TimeoutError, ValueError) as exc:
         raise ValueError("meme_media_unavailable") from exc
-    if not body or len(body) > MAX_BYTES:
+    if not body or len(body) > max_bytes:
         raise ValueError("meme_media_size")
     return body

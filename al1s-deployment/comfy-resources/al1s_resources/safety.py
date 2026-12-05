@@ -5,6 +5,10 @@ import stat
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_IMAGE_DATA = 4 * ((MAX_IMAGE_BYTES + 2) // 3) + 32
+MAX_IMAGE_PIXELS = 4096 * 4096
+
 CORE_HASHES = {
     "main.py": "baaa16d69ee78e08c490eeec20bf27c56b746c070f76cc05b4aa13cbc616bcef",
     "server.py": "52618f91c663dc6524a028162212e0434fc9239618ddc0efbf7c605027081c8c",
@@ -49,7 +53,7 @@ def check_files(root: Path, expected=CORE_HASHES):
 
 
 def write_intermediate(root, prompt, body):
-    if str(UUID(prompt)) != prompt or not 0 < len(body) <= 8 * 1024 * 1024:
+    if str(UUID(prompt)) != prompt or not 0 < len(body) <= MAX_IMAGE_BYTES:
         raise ValueError("resource_output_invalid")
     directory = Path(root).resolve(strict=True)
     for part in ("al1s-drawing", prompt):
@@ -70,7 +74,7 @@ def write_intermediate(root, prompt, body):
 def read_output(root: Path, prompt: str, filename: str, *, max_bytes: int) -> bytes:
     try:
         if (str(UUID(prompt)) != prompt or not re.fullmatch(r"(?:output_[0-9]{5,}_|intermediate)[.]png", filename)
-                or type(max_bytes) is not int or not 0 < max_bytes <= 8 * 1024 * 1024):
+                or type(max_bytes) is not int or not 0 < max_bytes <= MAX_IMAGE_BYTES):
             raise ValueError("resource_output_invalid")
         root = Path(root).resolve(strict=True)
         current = root

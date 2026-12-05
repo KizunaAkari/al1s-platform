@@ -33,8 +33,10 @@ def _call(identity, name, arguments, signature=None):
 class ModelProvider:
     def __init__(self, kind, model, client):
         self.kind, self.model, self.client = kind, model, client
+        self.last_response_diagnostics = None
 
     async def generate(self, system, messages, tools=(), *, json_output=False):
+        self.last_response_diagnostics = None
         if self.kind == 'openai_chat_completion':
             return await self._chat(system, messages, tools, json_output)
         if self.kind == 'openai_responses':
@@ -55,9 +57,17 @@ class ModelProvider:
         choices = response.get('choices') or []
         if not choices:
             raise ValueError('ai_model_response_invalid')
-        message = _dict(choices[0]).get('message') or {}
+        choice = _dict(choices[0])
+        message = choice.get('message') or {}
         message = _dict(message)
         text = message.get('content') or ''
+        finish = choice.get('finish_reason')
+        self.last_response_diagnostics = {
+            'finish_reason': finish if isinstance(finish, str) and finish in {
+                'stop', 'length', 'content_filter', 'tool_calls', 'function_call'} else 'other',
+            'refusal_present': bool(message['refusal']) if 'refusal' in message else None,
+            'content_present': bool(text),
+        }
         if not isinstance(text, str):
             raise ValueError('ai_model_response_invalid')
         calls = []
@@ -78,6 +88,7 @@ class ModelProvider:
                 {'type': 'input_text', 'text': 'Return a JSON object.'}]})
         response = _dict(await self.client.responses.create(**request))
         texts, calls, reasoning = [], [], []
+        refusal_present = False
         for item in response.get('output') or []:
             item = _dict(item)
             if item.get('type') == 'function_call':
@@ -89,6 +100,15 @@ class ModelProvider:
                     part = _dict(part)
                     if part.get('type') == 'output_text' and isinstance(part.get('text'), str):
                         texts.append(part['text'])
+                    elif part.get('type') == 'refusal':
+                        refusal_present = True
+        status = response.get('status')
+        self.last_response_diagnostics = {
+            'finish_reason': status if isinstance(status, str) and status in {
+                'completed', 'incomplete', 'failed', 'cancelled'} else 'other',
+            'refusal_present': True if refusal_present else None,
+            'content_present': bool(texts),
+        }
         return {'text': '\n'.join(texts), 'tool_calls': calls, 'reasoning_items': reasoning}
 
     async def _gemini(self, system, messages, tools, json_output):
@@ -104,7 +124,8 @@ class ModelProvider:
         candidates = response.get('candidates') or []
         if not candidates:
             raise ValueError('ai_model_response_invalid')
-        content = _dict(_dict(candidates[0]).get('content') or {})
+        candidate = _dict(candidates[0])
+        content = _dict(candidate.get('content') or {})
         texts, calls, thinking_signature = [], [], None
         for part in content.get('parts') or []:
             part = _dict(part)
@@ -118,4 +139,11 @@ class ModelProvider:
                 function = _dict(part['function_call'])
                 calls.append(_call(function.get('id') or uuid4().hex, function.get('name'),
                                    function.get('args') or {}, part.get('thought_signature')))
+        finish = candidate.get('finish_reason')
+        reasons = {'STOP': 'stop', 'MAX_TOKENS': 'length', 'SAFETY': 'content_filter'}
+        self.last_response_diagnostics = {
+            'finish_reason': reasons.get(finish, 'other') if isinstance(finish, str) else 'other',
+            'refusal_present': True if finish == 'SAFETY' else None,
+            'content_present': bool(texts),
+        }
         return {'text': '\n'.join(texts), 'tool_calls': calls, 'thinking_signature': thinking_signature}

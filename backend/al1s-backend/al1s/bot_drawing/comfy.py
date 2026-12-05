@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 from io import BytesIO
 from uuid import UUID
@@ -9,11 +10,22 @@ import httpx
 from PIL import Image
 
 from al1s.bot_ai.managed.smart_contract import local_endpoint
-from al1s.meme_workshop.images import MAX_BYTES, MAX_PIXELS
-from .media import MAX_IMAGE_DATA
+from .media import MAX_BYTES, MAX_IMAGE_DATA, MAX_PIXELS
 from .workflow import MAX_GRAPH_BYTES, _hash
 
 _RESOURCE = "/al1s/resources/v1"
+
+
+def _submission_log(prompt_id, phase, reason, error=None):
+    record = {"event": "drawing_comfy_submit_failed", "level": "warning", "component": "comfy",
+              "prompt_id": str(prompt_id), "phase": phase, "reason": reason}
+    if error is not None:
+        record["exception"] = type(error).__name__
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            record["http_status"] = status
+    logging.getLogger(__name__).warning(json.dumps(record, separators=(",", ":")))
 
 
 def owned_output(result: object, prompt_id: UUID, node_id: str, *, owner: str | None = None) -> str:
@@ -215,17 +227,22 @@ class DrawingComfyClient:
                 body={"service_id": str(service_id), "owner": self.owner, "operation": operation,
                       "execution_hash": execution_hash})
             if begun.get("started") is not True:
+                _submission_log(prompt_id, "resource_begin", "not_started")
                 return "unknown"
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as error:
+            _submission_log(prompt_id, "resource_begin", "response_unknown", error)
             return "unknown"
         try:
             result = await self._json("POST", "/prompt", body={"prompt_id": str(prompt_id),
                 "client_id": self.owner, "prompt": graph})
-        except httpx.RequestError:
+        except httpx.RequestError as error:
+            _submission_log(prompt_id, "submit", "transport_unknown", error)
             return "unknown"
         except httpx.HTTPStatusError as error:
+            _submission_log(prompt_id, "submit", "rejected" if error.response.status_code == 400 else "response_unknown", error)
             return "rejected" if error.response.status_code == 400 else "unknown"
         if result.get("prompt_id") != str(prompt_id):
+            _submission_log(prompt_id, "submit", "receipt_mismatch")
             raise ValueError("comfy_job_id_mismatch")
         return "accepted"
 

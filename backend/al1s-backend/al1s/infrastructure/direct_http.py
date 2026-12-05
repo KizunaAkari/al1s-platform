@@ -1,6 +1,8 @@
 """Shared network policy for requests that carry platform or Bot credentials."""
 
 import json
+import socket
+import ssl
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -24,6 +26,8 @@ class NoRedirect(HTTPRedirectHandler):
 class DirectHttpError(Exception):
     code: str
     retryable: bool
+    http_status: int | None = None
+    network_reason: str | None = None
 
 
 def post_json_direct(
@@ -51,8 +55,13 @@ def post_json_direct(
             raise DirectHttpError("response_too_large", False)
         return json.loads(raw)
     except HTTPError as exc:
-        raise DirectHttpError("http_error", exc.code == 429 or exc.code >= 500) from None
-    except (URLError, TimeoutError, OSError):
-        raise DirectHttpError("transport_unknown", True) from None
+        raise DirectHttpError("http_error", exc.code == 429 or exc.code >= 500, http_status=exc.code) from None
+    except (URLError, TimeoutError, OSError) as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
+        reason = ("timeout" if isinstance(cause, TimeoutError) else
+                  "dns" if isinstance(cause, socket.gaierror) else
+                  "tls" if isinstance(cause, ssl.SSLError) else
+                  "connection_refused" if isinstance(cause, ConnectionRefusedError) else "network")
+        raise DirectHttpError("transport_unknown", True, network_reason=reason) from None
     except (ValueError, UnicodeError):
         raise DirectHttpError("invalid_response", False) from None

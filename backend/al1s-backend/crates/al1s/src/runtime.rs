@@ -42,7 +42,7 @@ use crate::retained_logs::{Level, LocalLog, RetainedWriter, run_receiver};
 use crate::scheduler;
 use crate::storage::{Storage, StorageError};
 
-const P0_SCHEMA_HEAD: &str = "20261203_0089";
+const P0_SCHEMA_HEAD: &str = "20261204_0090";
 // Leave ten seconds of the Compose grace period for runtime teardown.
 const STOP_BUDGET: Duration = Duration::from_secs(380);
 
@@ -199,7 +199,7 @@ async fn serve_config(config: Config, stop_signal: impl Future<Output = RunResul
         .merge(crate::http::bot_proxy_routes(
             admin.clone(),
             config.database.clone(),
-            config.bot_proxy,
+            config.bot_proxy.with_logs(send_logs.clone()),
         ))
         .merge(crate::http::linux_release_routes(
             admin.clone(),

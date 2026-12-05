@@ -3,12 +3,14 @@ import hashlib
 import inspect
 import json
 import logging
+import math
+import re
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
-from .safety import write_intermediate
+from .safety import MAX_IMAGE_BYTES, MAX_IMAGE_DATA, MAX_IMAGE_PIXELS, write_intermediate
 
 _VISION_FILES = {
     "model-00001-of-00002.safetensors": "30a01a0556622645a3cce87b655bbbbbc1f170c196099f1b666c93202c3339a9",
@@ -61,23 +63,75 @@ def _schema(native):
 
 
 def _inline_image(value):
-    if not isinstance(value, str) or len(value) > 12 * 1024 * 1024 or not value.startswith("data:image/"):
+    if not isinstance(value, str) or len(value) > MAX_IMAGE_DATA or not value.startswith("data:image/"):
         raise ValueError("resource_image_invalid")
     try:
         header, encoded = value.split(",", 1)
         if header not in {"data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64"}:
             raise ValueError("resource_image_invalid")
         body = base64.b64decode(encoded, validate=True)
-        if not body or len(body) > 8 * 1024 * 1024:
+        if not body or len(body) > MAX_IMAGE_BYTES:
             raise ValueError("resource_image_invalid")
         with Image.open(BytesIO(body), formats=["PNG", "JPEG", "WEBP"]) as image:
             width, height = image.size
             if (image.format.lower() != header[11:-7] or getattr(image, "n_frames", 1) != 1
-                    or min(width, height) < 1 or max(width, height) > 4096 or width * height > 8_000_000):
+                    or min(width, height) < 1 or max(width, height) > 4096 or width * height > MAX_IMAGE_PIXELS):
                 raise ValueError("resource_image_invalid")
             image.load()
     except Exception as error:
         raise ValueError("resource_image_invalid") from error
+
+
+def _region_bounds(text, width, height):
+    full = (0, 0, width, height)
+    if not isinstance(text, str) or width < 32 or height < 32:
+        return full
+    try:
+        match = re.search(r"\{[^{}]*\}", text, re.S)
+        data = json.loads(match.group() if match else text)
+        if not isinstance(data, dict) or str(data.get("mode", "local")).lower() != "local":
+            return full
+        box = data.get("bbox_2d", data.get("bbox"))
+        if (not isinstance(box, list) or len(box) != 4
+                or any(type(v) not in {int, float} or not math.isfinite(v) or not 0 <= v <= 1000 for v in box)
+                or max(box) <= 1 or box[0] >= box[2] or box[1] >= box[3]):
+            return full
+        x0, y0, x1, y1 = box[0] * width / 1000, box[1] * height / 1000, box[2] * width / 1000, box[3] * height / 1000
+        pad_x = max((x1 - x0) * 0.5, width * 0.06)
+        pad_y = max((y1 - y0) * 0.5, height * 0.06)
+        x0, x1 = max(0, x0 - pad_x), min(width, x1 + pad_x)
+        y0, y1 = max(0, y0 - pad_y), min(height, y1 + pad_y)
+        crop_w = min(width // 32 * 32, max(32, math.ceil((x1 - x0) / 32) * 32))
+        crop_h = min(height // 32 * 32, max(32, math.ceil((y1 - y0) / 32) * 32))
+        left = max(0, min(width - crop_w, round((x0 + x1 - crop_w) / 2)))
+        top = max(0, min(height - crop_h, round((y0 + y1 - crop_h) / 2)))
+        if crop_w * crop_h >= width * height * 0.85:
+            return full
+        return (left, top, left + crop_w, top + crop_h)
+    except (TypeError, ValueError, OverflowError):
+        return full
+
+
+def _region_instructions(prompt, node_id):
+    if not isinstance(prompt, dict):
+        return "", ""
+    region = str(node_id)
+    edits = [node.get("inputs", {}).get("prompt", "") for node in prompt.values()
+             if isinstance(node, dict) and node.get("class_type") == "TextEncodeQwenImage21"
+             and node.get("inputs", {}).get("images.image_1") == [region, 0]]
+    refinements = []
+    for node in prompt.values():
+        if not isinstance(node, dict) or node.get("class_type") != "KSampler":
+            continue
+        link = node.get("inputs", {}).get("positive")
+        if not isinstance(link, list) or len(link) != 2 or link[1] != 0:
+            continue
+        encoder = prompt.get(str(link[0]), {})
+        if isinstance(encoder, dict) and encoder.get("class_type") == "CLIPTextEncode":
+            refinements.append(encoder.get("inputs", {}).get("text", ""))
+    if len(edits) != 1 or len(refinements) != 1 or not all(isinstance(v, str) for v in [edits[0], refinements[0]]):
+        return "", ""
+    return edits[0][-2000:], refinements[0][-2000:]
 
 
 def build_nodes(registry, native_nodes, *, current_job, folder_paths=None, verify_asset=None):
@@ -133,8 +187,11 @@ def build_nodes(registry, native_nodes, *, current_job, folder_paths=None, verif
         class Checkpoint(Common):
             RETURN_TYPES = checkpoint_native.RETURN_TYPES
             @classmethod
-            def INPUT_TYPES(cls): return _schema(checkpoint_native)
-            def process(self, ckpt_name, al1s_prompt_id):
+            def INPUT_TYPES(cls):
+                value = _schema(checkpoint_native)
+                value.setdefault("optional", {})["region_ready"] = ("AL1S_REGION",)
+                return value
+            def process(self, ckpt_name, al1s_prompt_id, region_ready=None):
                 check(al1s_prompt_id)
                 digest = asset_hash(al1s_prompt_id, "checkpoints", ckpt_name)
                 key = _cache_key("checkpoint", digest)
@@ -287,5 +344,119 @@ def build_nodes(registry, native_nodes, *, current_job, folder_paths=None, verif
                 value[0].al1s_ready = True
                 return result
         result["AL1SQwenVLAdvanced"] = Vision
+
+        class RegionCrop(Common):
+            RETURN_TYPES = ("IMAGE", "AL1S_REGION")
+            RETURN_NAMES = ("cropped_image", "region")
+            CATEGORY = "AL1S/image"
+
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"image": ("IMAGE",)}, "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"}}
+
+            def process(self, image, prompt=None, unique_id=None):
+                import torch.nn.functional as functional
+
+                if image.ndim != 4 or image.shape[0] != 1 or image.shape[-1] < 3:
+                    raise ValueError("resource_image_invalid")
+                height, width = image.shape[1:3]
+                bounds = (0, 0, width, height)
+                edit, refine = _region_instructions(prompt, unique_id)
+                if edit.strip() or refine.strip():
+                    model = None
+                    try:
+                        _check_vision_assets(folder_paths, vision_native)
+                        scale = min(1.0, 1536 / max(width, height))
+                        preview = functional.interpolate(image[..., :3].movedim(-1, 1),
+                            size=(max(1, round(height * scale)), max(1, round(width * scale))),
+                            mode="bilinear", align_corners=False).movedim(1, -1)
+                        request = ("Determine whether both image-edit requests affect one local area. "
+                            "If either changes the whole image, the region is unclear, or edits affect separate areas, "
+                            'return only {"mode":"global"}. Otherwise return only JSON '
+                            '{"mode":"local","bbox_2d":[x1,y1,x2,y2]} with coordinates normalized to 0-1000. '
+                            "The box must include the target, nearby interacting parts, and room for any replacement. "
+                            "Requests: " + json.dumps({"edit": edit, "refine": refine}, ensure_ascii=False))
+                        model = vision_native()
+                        response = model.process(model_name="Qwen3-VL-4B-Instruct", quantization="4-bit (VRAM-friendly)",
+                            attention_mode="sdpa", use_torch_compile=False, device="auto",
+                            preset_prompt="🖼️ Detailed Description", custom_prompt=request, max_tokens=192,
+                            temperature=0.1, top_p=0.9, num_beams=1, repetition_penalty=1.1, frame_count=9,
+                            video_frame_size="auto", keep_model_loaded=False, seed=1, image=preview)
+                        bounds = _region_bounds(response[0], width, height)
+                    except Exception as error:
+                        logging.getLogger(__name__).warning("region_localization_fallback:%s", type(error).__name__)
+                    finally:
+                        if model is not None and getattr(model, "model", None) is not None:
+                            try:
+                                model.clear()
+                            except Exception as error:
+                                logging.getLogger(__name__).warning("region_model_release_failed:%s", type(error).__name__)
+                left, top, right, bottom = bounds
+                logging.getLogger(__name__).info("region_selection:%s source=%sx%s crop=%sx%s",
+                    "full" if bounds == (0, 0, width, height) else "local",
+                    width, height, right - left, bottom - top)
+                return image[:, top:bottom, left:right, :], {"bounds": bounds, "size": (width, height)}
+
+        class RegionStitch(Common):
+            RETURN_TYPES = ("IMAGE",)
+            CATEGORY = "AL1S/image"
+
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"original": ("IMAGE",), "edited": ("IMAGE",), "region": ("AL1S_REGION",)}}
+
+            def process(self, original, edited, region):
+                import torch
+                import torch.nn.functional as functional
+
+                if (original.ndim != 4 or edited.ndim != 4 or original.shape[0] != 1 or edited.shape[0] != 1
+                        or original.shape[-1] != 3 or edited.shape[-1] < 3 or not isinstance(region, dict)
+                        or region.get("size") != (original.shape[2], original.shape[1])):
+                    raise ValueError("resource_image_invalid")
+                left, top, right, bottom = region["bounds"]
+                width, height = region["size"]
+                if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+                    raise ValueError("resource_image_invalid")
+                patch = edited[..., :3].to(device=original.device, dtype=original.dtype)
+                if patch.shape[1:3] != (bottom - top, right - left):
+                    patch = functional.interpolate(patch.movedim(-1, 1), size=(bottom - top, right - left),
+                                                   mode="bilinear", align_corners=False).movedim(1, -1)
+                if (left, top, right, bottom) == (0, 0, width, height):
+                    return (patch,)
+                feather = min(32, (right - left) // 4, (bottom - top) // 4)
+                weight = torch.ones((1, bottom - top, right - left, 1), dtype=original.dtype, device=original.device)
+                if feather:
+                    ramp = torch.linspace(0, 1, feather, dtype=original.dtype, device=original.device)
+                    if left: weight[:, :, :feather, :] *= ramp.view(1, 1, -1, 1)
+                    if right < width: weight[:, :, -feather:, :] *= ramp.flip(0).view(1, 1, -1, 1)
+                    if top: weight[:, :feather, :, :] *= ramp.view(1, -1, 1, 1)
+                    if bottom < height: weight[:, -feather:, :, :] *= ramp.flip(0).view(1, -1, 1, 1)
+                result_image = original.clone()
+                region_image = original[:, top:bottom, left:right, :]
+                result_image[:, top:bottom, left:right, :] = region_image * (1 - weight) + patch * weight
+                return (result_image,)
+
+        class ManagedRegionCrop(RegionCrop):
+            CATEGORY = "AL1S/internal"
+
+            @classmethod
+            def INPUT_TYPES(cls): return _schema(RegionCrop)
+
+            def process(self, image, al1s_prompt_id, prompt=None, unique_id=None):
+                check(al1s_prompt_id)
+                return super().process(image, prompt=prompt, unique_id=unique_id)
+
+        class ManagedRegionStitch(RegionStitch):
+            CATEGORY = "AL1S/internal"
+
+            @classmethod
+            def INPUT_TYPES(cls): return _schema(RegionStitch)
+
+            def process(self, original, edited, region, al1s_prompt_id):
+                check(al1s_prompt_id)
+                return super().process(original, edited, region)
+
+        result.update({"AL1SRegionCrop": RegionCrop, "AL1SRegionStitch": RegionStitch,
+                       "AL1SManagedRegionCrop": ManagedRegionCrop, "AL1SManagedRegionStitch": ManagedRegionStitch})
 
     return result

@@ -371,7 +371,7 @@ fn drawing(
         (["presets", id], "DELETE") if legacy_id(id) => (0, 15),
         (["presets", id], "PUT") if legacy_id(id) => (320 * KIB, 15),
         (["presets", id, "check"], "POST") if legacy_id(id) => (9 * MIB, 120),
-        (["presets", id, "preview"], "POST") if legacy_id(id) => (9 * MIB, 15),
+        (["presets", id, "preview"], "POST") if legacy_id(id) => (17 * MIB, 15),
         (["tasks", "batch-delete"], "POST") => (8 * KIB, 15),
         (["tasks", id] | ["tasks", id, "image" | "intermediate-image"], "GET") if legacy_id(id) => (0, 15),
         (["tasks", id, "cancel" | "retry-send"], "POST") if legacy_id(id) => (4 * KIB, 15),
