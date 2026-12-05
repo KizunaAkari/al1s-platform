@@ -1,5 +1,9 @@
-# Private workspace documentation. Source repositories are maintained separately.
-/docs/
+# Publish only the curated developer guides; keep local records/assets private.
+/docs/*
+!/docs/README.md
+!/docs/design.md
+!/docs/rust-migration.md
+!/docs/workspace-map.md
 /backups/
 
 # Local runtime data, evidence and developer tools.

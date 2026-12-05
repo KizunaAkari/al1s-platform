@@ -1,9 +1,14 @@
 # AL-1S
 
-AL-1S 提供手机脚本编辑、定时执行、结果查看和 QQ、Discord 消息管理。Linux 终端通过 ADB 连接手机，Android 终端可直接接入平台。
+AL1S provides phone-script editing, scheduled execution, result inspection, and QQ/Discord integrations. Linux terminals control devices through ADB; Android terminals can connect directly to the platform.
 
-`main` 以 Rust 平台应用为源码基线：后端 Cargo workspace 位于 `backend/al1s-backend/`，包含 `al1s` 和 `al1s-maa`；Vue 前端随 Rust 应用镜像交付。数据库迁移和 ops 兼容工具仍使用现有 Python 实现，Discord、Linux 和 Android 终端保留各自运行时。
+The platform application on `main` is the Rust Cargo workspace in `backend/al1s-backend/`, containing `al1s` and `al1s-maa`. The app image includes the Vue frontend. Alembic, ops compatibility and Bot features retain their Python consumers; Discord, Linux and Android keep their respective runtimes.
 
-在项目根目录打开源码；前端和终端是 Git 子模块。安装和构建见[部署说明](al1s-deployment/README.md#新环境配置与构建)，问题反馈见 [GitHub Issues](https://github.com/KizunaAkari/al1s-platform/issues)。
+Clone the complete workspace with its two independent submodules:
 
-完整本机工作区的设计说明在 `docs/design.md`，Codex 开发手册在 `docs/README.md`。
+```sh
+git clone --recurse-submodules https://github.com/KizunaAkari/al1s-platform.git AL1S
+cd AL1S
+```
+
+Start with the [developer guide](docs/README.md), [architecture](docs/design.md) and [workspace map](docs/workspace-map.md). Installation and container builds are owned by the [deployment guide](al1s-deployment/README.md). Report problems through [GitHub Issues](https://github.com/KizunaAkari/al1s-platform/issues).

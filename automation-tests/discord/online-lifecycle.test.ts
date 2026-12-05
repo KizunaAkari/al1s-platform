@@ -292,6 +292,7 @@ describe("online worker lifecycle", () => {
     const worker = startWorker({ login: async () => {}, loadRules: () => new Promise(resolve => { finish = resolve; }) });
     await vi.waitFor(() => expect(worker.provider.loadForwardRules).toHaveBeenCalledOnce());
     expect(worker.client.login).not.toHaveBeenCalled();
+    expect(worker.provider.loadForwardRules).toHaveBeenCalledWith(expect.any(AbortSignal), true);
     finish([]); await worker.importPromise;
     expect(worker.client.login).toHaveBeenCalledOnce();
     expect(worker.order.indexOf("loadForwardRules")).toBeLessThan(worker.order.indexOf("login"));

@@ -102,7 +102,7 @@ async function main(): Promise<void> {
   }
   stopHeartbeat = provider.startHeartbeat?.(() => health.platformSnapshot());
   try {
-    const rules = await provider.loadForwardRules(startupAbort.signal);
+    const rules = await provider.loadForwardRules(startupAbort.signal, true);
     if (stopping) return;
     bridge.setRules(rules);
   } catch (error) {

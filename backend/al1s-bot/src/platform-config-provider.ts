@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { WorkerIdentity } from "./health/state.js";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 
 import { z } from "zod";
 
@@ -117,10 +118,39 @@ export class PlatformConfigProvider {
     }
   }
 
-  public async loadForwardRules(signal?: AbortSignal): Promise<ForwardRule[]> {
-    const response = await this.request("/api/v1/bots/worker/forward-rules", { method: "GET", ...(signal ? { signal } : {}) });
-    if (!response.ok) throw new Error(`Forward rules unavailable: ${response.status}`);
+  public async loadForwardRules(signal?: AbortSignal, waitForReady = false): Promise<ForwardRule[]> {
+    let response: Response | undefined;
+    let retryDelayMs = 1_000;
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        response = await this.request("/api/v1/bots/worker/forward-rules", { method: "GET", ...(signal ? { signal } : {}) });
+      } catch (error) {
+        signal?.throwIfAborted();
+        const transient = (error instanceof TypeError && error.message === "fetch failed")
+          || (error instanceof Error && error.name === "TimeoutError");
+        if (!waitForReady || !transient) throw error;
+        response = undefined;
+      }
+      if (response?.ok) break;
+      if (response && (!waitForReady || ![408, 429, 500, 502, 503, 504].includes(response.status))) {
+        throw new Error(`Forward rules unavailable: ${response.status}`);
+      }
+      this.rulesFailureCount += 1;
+      this.rulesLastErrorCode = response ? `rules_initial_http_${response.status}` : "rules_initial_transport_failed";
+      const retryAfterSeconds = Number(response?.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.max(retryDelayMs, retryAfterSeconds * 1_000) : retryDelayMs;
+      await response?.body?.cancel().catch(() => undefined);
+      await wait(delayMs, undefined, signal ? { signal } : undefined);
+      retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+    }
     const payload = z.object({ items: z.array(forwardRuleSchema).max(500) }).parse(await response.json());
+    if (waitForReady) {
+      this.rulesFailureCount = 0;
+      this.rulesLastErrorCode = null;
+      this.rulesLastSuccessAt = new Date().toISOString();
+    }
     return payload.items.map(item => ({
       id: item.id, version: item.row_version, guildId: item.guild_id,
       channelId: item.channel_id,
